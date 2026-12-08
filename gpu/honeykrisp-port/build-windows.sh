@@ -667,7 +667,7 @@ rg -Fq -e "join_paths(meson.project_source_root(), 'src/asahi')" \
     sed -n '32,48p' "$scratch/src/asahi/libagx/meson.build" >&2
     exit 3
 }
-rg -Fq "meson.get_external_property('ntagx_kmd_uapi_core')" \
+rg -Fq "meson.get_external_property('ntagx_kmd_uapi_core'" \
     "$scratch/src/asahi/lib/meson.build" || {
     print -u2 "KMD UAPI cross property fix was not applied"
     exit 3

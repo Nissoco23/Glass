@@ -51,6 +51,13 @@ APPROVED = {
         "chrono.cpp.obj): GetModuleHandleW + GetProcAddress for "
         "GetSystemTimePreciseAsFileTime; no LoadLibrary, and KERNEL32.dll "
         "is imported",
+    # Mesa f1d937c6a01: new in unified-windows since the pin.
+    ("ascii", "d3d11.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp D3D11 present path (PR 2108)",
+    ("ascii", "dxgi.dll"):
+        "src/vulkan/wsi/wsi_common_win32.cpp D3D11 present path (PR 2108)",
+    ("utf16", "advapi32.dll"):
+        "src/util/disk_cache.c:96-98 GetModuleHandleW, then LoadLibraryW",
 }
 
 NAME = rb"[A-Za-z0-9_.%:\\/\-]"
