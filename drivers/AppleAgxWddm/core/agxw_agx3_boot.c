@@ -2533,14 +2533,15 @@ int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
     rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
     if (rc == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
-    /* 25G76 M5 Region C layout is unshifted (common26 shifts >=0x38 by +4 to
-     * 0xe8/0xec, see Linux m5/initdata.rs encode_common26_region_c). On 25G76
-     * effort_override is 0xe8 and effort is 0xe4. Write override=0 first, then
-     * effort, publishing via full system barrier. */
-    st32(rc, 0xe8u, 0u);
+    /* Region C effort / effort_override: 0xe4/0xe8 on 25G76. common26 (26B123)
+     * moves every field from 0x38 on up by 4, so 0xe8/0xec there (Linux
+     * g17/fw/m5/power.rs EFFORT, EFFORT_OVERRIDE). With the 25G76 offsets a
+     * common26 firmware got effort 0 and stayed at its idle state. Write
+     * override=0 first, then effort, publishing via full system barrier. */
+    st32(rc, COMMON26(b) ? 0xecu : 0xe8u, 0u);
     if (b->ops.barrier)
         b->ops.barrier(b->ops.context);
-    st32(rc, 0xe4u, effort);
+    st32(rc, COMMON26(b) ? 0xe8u : 0xe4u, effort);
     if (b->ops.barrier)
         b->ops.barrier(b->ops.context);
     b->current_effort = effort;
