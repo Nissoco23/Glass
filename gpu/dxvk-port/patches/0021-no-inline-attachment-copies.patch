@@ -1,0 +1,24 @@
+Subject: [PATCH] dxvk: never copy a bound attachment inside its render pass
+
+DWM samples its own render target for acrylic and mica backdrops.
+---
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index a0c60bd3..dd955ea6 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -4717,8 +4717,13 @@ namespace dxvk {
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
+-    if (!m_flags.test(DxvkContextFlag::GpRenderPassActive))
+-      return false;
++    // Aurora: never copy a bound attachment from inside its own render pass.
++    // The compositor does this for every blurred backdrop. Its shared surfaces
++    // cannot be relocated to add INPUT_ATTACHMENT usage, so each attempt ended
++    // the pass and logged an error before falling back; private surfaces took
++    // the local-read + fragment storage-write path, which is unqualified on
++    // this tile-based GPU. The ordinary copy ends the pass once.
++    return false;
+ 
+     // Ignore non-2D image due to extra complexity
+     if (dstImage.info().type != VK_IMAGE_TYPE_2D
