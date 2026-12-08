@@ -398,7 +398,9 @@ static NTSTATUS J813ProbeStartKnownInventory(
             Io.unmap_table = J813UnmapTable;
             Io.os_ram_overlaps = J813OsRamOverlaps;
             (VOID)asi_direct_probe_collect_ex(Board, &Io, Result);
-            if (Result->fb_status == ASI_DIRECT_OK) {
+            /* fb_length is 0 without a framebuffer. The firmware protocol must
+             * not depend on finding one (ASI_J813_FIRMWARE_27_2). */
+            if (Result->fb_status == ASI_DIRECT_OK || ASI_J813_FIRMWARE_27_2) {
                 Board = asi_dcp_board_refine_from_fb_length(
                     Board, Result->fb_length);
             }

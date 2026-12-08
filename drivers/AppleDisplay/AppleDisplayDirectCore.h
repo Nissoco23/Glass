@@ -29,6 +29,13 @@ enum asi_dcp_board_id {
     ASI_DCP_BOARD_J815 = 2,
 };
 
+/* 1 = this build is for a J813 on macOS 27.2 system firmware. The driver has no
+ * runtime view of the DCP firmware version, so it is a build choice; 0 keeps
+ * the macOS 26 protocol, as before. */
+#ifndef ASI_J813_FIRMWARE_27_2
+#define ASI_J813_FIRMWARE_27_2 0
+#endif
+
 enum asi_dcp_proto_kind {
     ASI_DCP_PROTO_H17G_26 = 0, /* J813 (T8142, macOS 26.x) */
     ASI_DCP_PROTO_V27_2 = 1,   /* J516c (T6031, macOS 27.2) */
@@ -203,6 +210,7 @@ struct asi_dcp_board_config {
 };
 
 extern const struct asi_dcp_board_config asi_dcp_board_j813;
+extern const struct asi_dcp_board_config asi_dcp_board_j813_27_2;
 extern const struct asi_dcp_board_config asi_dcp_board_j815;
 extern const struct asi_dcp_board_config asi_dcp_board_j516c;
 
