@@ -17,6 +17,7 @@
 
 #include "AppleAopT8152Core.h"
 #include "AppleAopT8142Core.h"
+#include "AppleAopT8142SpkProt.h"
 #include "AppleAopAfkCore.h"
 #include "AppleAopIoctl.h"
 #include "../AppleI2c/AppleI2cCore.h"
@@ -30,6 +31,7 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 #define NTASI_T8152_DMA_TIMER_MS         2u
 #define NTASI_T8152_WATCHDOG_TIMER_MS    50u
 #define NTASI_T8152_JACK_POLL_DIVIDER    4u   /* 4 * 50 ms = 200 ms */
+#define NTASI_T8152_J813_PUBLISH_DIVIDER 20u  /* 20 * 50 ms = 1 s status refresh */
 
 /* Default DMA ring period geometries (all 48 kHz, 4 periods per ring). */
 #define NTASI_T8152_RING_PERIODS         4u
@@ -298,6 +300,12 @@ typedef struct _NTASI_AOP_T8152_STATE {
     ULONG              SenseStagingFrames;
     BOOLEAN            NeedEmergencyCutoff;
     BOOLEAN            SpeakerRenderRunning;
+
+    /* J813: AppleAopT8142SpkProt replaces the J804 supervisor (under DmaLock) */
+    struct ntasi_j813sp J813Prot;
+    LONG               SpeakerMaxGainDbReg;     /* registry SpeakerMaxGainDb (signed dB) */
+    BOOLEAN            SpeakerMaxGainDbPresent;
+    ULONG              J813PublishedTripMask;   /* last trip mask written to the registry */
 
     /* Locks & timers */
     WDFSPINLOCK        DmaLock;

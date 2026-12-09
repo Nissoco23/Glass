@@ -44,6 +44,21 @@ cold start, uses bounded RTKit/AFK waits, inspects rather than replaces an
 inherited AOP DART domain, and publishes the ACX circuit only after the named
 service and data path are live. It never stops the system AOP on teardown.
 
+## J813 speakers
+
+On J813 (13-inch MacBook Air, M5) the four SN012776 speaker amps are
+protected by `AppleAopT8142SpkProt`: a voice-coil thermal model (every bank
+on every lane, hottest governs) driven by the amps' V/I sense, a
+75 ms stale-sense watchdog, |Z|/R/power/voltage plausibility checks, a
+render-versus-sense cross-check, amp fault and die-temperature trips, and a
+hard level ceiling (`SpeakerMaxGainDb`, default -30 dB, never above -20 dB).
+`SpeakerAudible` is 0 by default, which keeps the amps in MUTE while the model
+runs and reports in the V3 block of `AppleAopT8152StatusV1`.
+
+No speaker-specific number is compiled in: the thermal model is extracted
+from the owner's own macOS speaker data and loaded at device start, and the
+speakers stay muted without it. See [SPEAKER_MODEL.md](SPEAKER_MODEL.md).
+
 ## Architecture
 
 - `AppleAopAudio.c`, `.h`, `.inx`: KMDF/ACX resources and stream integration.
@@ -53,6 +68,7 @@ service and data path are live. It never stops the system AOP on teardown.
   codecs.
 - `AppleAopCaptureCore.c`: stream and ADMAC planning.
 - `AppleAopIoctl.h`: read-only telemetry contract.
+- `AppleAopT8142SpkProt.c`: J813 speaker protection (pure C, host-tested).
 
 Start telemetry is signature-bearing V3 with a sampled bitmap. Unsampled zero
 values are reported as absent, configuration echoes are distinguished from

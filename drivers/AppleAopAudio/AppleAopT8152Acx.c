@@ -8,7 +8,8 @@
  *   2. "Apple 3.5mm Headphones"          (Render,  cout,  48 kHz 2ch 16/24/32 PCM + ACXJACK)
  *   3. "Apple 3.5mm Headset Microphone"  (Capture, cin,   48 kHz 1ch 16/24/32 PCM + ACXJACK)
  *   4. "Apple Internal Speakers"         (Render,  spkr,  48 kHz 2ch 16/24/32 PCM -> 6ch TDM;
- *                                          J813: 4 slots, "(Muted)", amps never leave MUTE)
+ *                                          J813: 4 slots; "(Muted)" unless SpeakerAudible
+ *                                          = 1, then AppleAopT8142SpkProt gates it)
  *
  * Pure integer conversion throughout (zero FPU/NEON instructions).
  */
@@ -1041,8 +1042,11 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     DECLARE_CONST_UNICODE_STRING(nameCout, L"Apple 3.5mm Headphones");
     DECLARE_CONST_UNICODE_STRING(nameCin,  L"Apple 3.5mm Headset Microphone");
     DECLARE_CONST_UNICODE_STRING(nameSpkr, L"Apple Internal Speakers");
-    /* J813: the amps never leave MUTE in this build; say so where users look. */
+    /* J813: say where users look whether SpeakerAudible authorised the amps
+     * (AppleAopT8142SpkProt still gates every period, under a hard ceiling). */
     DECLARE_CONST_UNICODE_STRING(nameSpkrMuted, L"Apple Internal Speakers (Muted)");
+    DECLARE_CONST_UNICODE_STRING(nameSpkrCapped, L"Apple Internal Speakers (Protected, capped)");
+    PCUNICODE_STRING nameJ813Spkr;
 
     if (State == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -1076,10 +1080,11 @@ NTSTATUS AppleAopT8152AcxCreateCircuits(PNTASI_AOP_T8152_STATE State)
     }
 
     /* 4. Protected Internal Speakers (spkr) */
+    nameJ813Spkr = State->J813Prot.authorised ? &nameSpkrCapped : &nameSpkrMuted;
     if (State->AmpsReady && State->SvcSpkr.Attached) {
         status = T8152CreateOneCircuit(State, NtasiT8152StreamSpkr,
                                        &GUID_APPLE_T8152_SPKR_COMPONENT,
-                                       (State->Prof.Board == NtasiAopBoardJ813) ? &nameSpkrMuted
+                                       (State->Prof.Board == NtasiAopBoardJ813) ? nameJ813Spkr
                                                                                 : &nameSpkr,
                                        TRUE, &KSNODETYPE_SPEAKER, FALSE,
                                        &State->CircuitSpkr, NULL);

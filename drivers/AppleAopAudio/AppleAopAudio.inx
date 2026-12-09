@@ -119,11 +119,32 @@ KmdfService = AppleAopAudio, AppleAopAudio_Wdf
 ; ---------------------------------------------------------------------------
 ; J813 (13-inch MacBook Air, M5, T8142): ACPI\AURA8157 from Mu J813BoardPkg
 ; AUDIO.asl (NTASI_J813_AUDIO), which needs an Aura built with WINDOWS_AUDIO=1.
-; Internal microphones, the 3.5 mm jack, and the four SN012776 initialised
-; but MUTED: the driver never lets J813's amps leave MUTE whatever
-; SpeakerAudible says, and this section sets it to 0 regardless. The same
-; Mu table makes ACPI\AURA8156 (AppleAopSensors) resource-less, so sensors
-; are brokered over this driver and the AOP has one owner.
+; Internal microphones, the 3.5 mm jack, and the four SN012776 speaker amps.
+; The same Mu table makes ACPI\AURA8156 (AppleAopSensors) resource-less, so
+; sensors are brokered over this driver and the AOP has one owner.
+;
+; SPEAKERS STAY MUTED BY DEFAULT. A fresh install creates SpeakerAudible = 0
+; (an existing value survives reinstalls):
+; the amps sit in MUTE (DVC 0xC8) with V/I sense running, and the protection
+; model runs and reports (AppleAopT8152StatusV1, V3 block) without sound.
+; Only SpeakerAudible = 1 (exactly) authorises output, and even then every
+; period is gated by AppleAopT8142SpkProt: a voice-coil thermal model on the
+; amps' V/I sense, a <= 75 ms stale-sense watchdog, plausibility checks,
+; amp fault/die-temperature tripwires, and a hard level ceiling. The thermal
+; model is this Mac's own and is loaded at device start; without it the
+; speakers stay muted (the jack and microphones are unaffected):
+;   SpeakerProtectionModel  REG_BINARY written from the owner's own macOS
+;                     speaker data by tools/extract-j813-speaker-model.py
+;                     (see drivers/AppleAopAudio/SPEAKER_MODEL.md).
+;   SpeakerMaxGainDb  REG_DWORD read as SIGNED dB re amp full scale.
+;                     Absent = -30. Clamped in code to [-60, -20]; a positive
+;                     value is ignored (-30). Set it with PowerShell, e.g.
+;                     New-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\
+;                     Services\AppleAopAudio\Parameters -Name SpeakerMaxGainDb
+;                     -PropertyType DWord -Value -40
+; All three values are read when the device starts (disable/enable to apply).
+; This INF never writes SpeakerProtectionModel or SpeakerMaxGainDb.
+; A latched trip also needs a disable/enable.
 ; ---------------------------------------------------------------------------
 [AppleAopAudio_J813_Install.NT]
 Include = ks.inf,wdmaudio.inf
@@ -142,7 +163,9 @@ ServiceBinary = %13%\AppleAopAudio.sys
 AddReg = AppleAopAudio_J813_Service_AddReg
 
 [AppleAopAudio_J813_Service_AddReg]
-HKR, Parameters, SpeakerAudible, %REG_DWORD%, 0
+; NOCLOBBER: a fresh install creates SpeakerAudible = 0 (muted); a reinstall
+; or driver update keeps whatever value is already there.
+HKR, Parameters, SpeakerAudible, %REG_DWORD_NOCLOBBER%, 0
 
 [AppleAopAudio_J813_Install.NT.Wdf]
 KmdfService = AppleAopAudio, AppleAopAudio_Wdf
@@ -153,9 +176,10 @@ KmdfLibraryVersion = 1.33
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
 REG_DWORD = 0x00010001
+REG_DWORD_NOCLOBBER = 0x00010003
 ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple AOP audio driver"
 AppleAopAudio.DeviceDesc = "Apple Internal Microphone Array (AOP)"
-AppleAopAudio.J813.DeviceDesc = "Apple Audio (AOP: microphones, headphone jack, speakers muted)"
+AppleAopAudio.J813.DeviceDesc = "Apple Audio (AOP: microphones, headphone jack, protected speakers)"
 AppleAopAudio.ServiceDesc = "Apple AOP microphone array capture driver"

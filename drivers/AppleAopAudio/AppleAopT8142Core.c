@@ -233,9 +233,8 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
 
 bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop_valid)
 {
-    (void)speaker_audible_reg;
-    (void)bop_valid;
-    return false;
+    /* Exactly 1: a stray nonzero DWORD (0xFFFFFFFF, a typo) is not consent. */
+    return speaker_audible_reg == 1u && bop_valid;
 }
 
 void ntasi_t8142_convert_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,

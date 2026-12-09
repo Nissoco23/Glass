@@ -27,7 +27,8 @@
  *      0xc8 resting value, gain above 15, the thermal threshold disabled, the
  *      SDZ_MODE register written, or the fixed 250-BCLK ratio not programmed
  *      (the amps then report a bad TDM clock and trip on the first stream).
- *  10. The speaker output gate opens on J813 for any registry value.
+ *  10. The speaker authorisation gate opens on J813 for any registry value
+ *      but exactly SpeakerAudible == 1 with a valid ADT bop-config.
  *  11. The stereo -> 4-slot speaker frame is not L,R,L,R, or not S24_LE (the
  *      serializer sends the low 24 bits; MSB-aligned words are noise).
  */
@@ -282,8 +283,12 @@ static void test_j813_amps(void)
                NTASI_TAS2764_ERR_CAPACITY);
     }
 
+    /* Authorisation only (the protection core decides per period): exactly
+     * SpeakerAudible == 1 with the ADT bop-config, nothing else. */
     assert(!ntasi_t8142_speaker_output_permitted(0u, true));
-    assert(!ntasi_t8142_speaker_output_permitted(1u, true));
+    assert(ntasi_t8142_speaker_output_permitted(1u, true));
+    assert(!ntasi_t8142_speaker_output_permitted(1u, false));
+    assert(!ntasi_t8142_speaker_output_permitted(2u, true));
     assert(!ntasi_t8142_speaker_output_permitted(0xFFFFFFFFu, true));
 }
 

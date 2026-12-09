@@ -217,10 +217,12 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
                                       size_t capacity, size_t *out_count);
 
 /*
- * The J813 speaker output gate. AppleSpeakerSafetyCore models J804's six
- * speakers and twelve sense words; J813 has four and eight, and no J813
- * thermal model is validated. Until one is, nothing opens this gate: the
- * amps stay in MUTE (DVC 0xc8) with sense armed whatever SpeakerAudible says.
+ * The J813 speaker AUTHORISATION gate: SpeakerAudible must be exactly 1 and
+ * the ADT's bop-config must have reached the amps. This only authorises;
+ * whether a sample may leave is decided per period by the J813 protection
+ * (AppleAopT8142SpkProt: armed, untripped, fresh V/I sense, thermal model,
+ * hard ceiling). With SpeakerAudible 0 (the INF default) the amps stay in
+ * MUTE (DVC 0xc8) with sense armed.
  */
 bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop_valid);
 

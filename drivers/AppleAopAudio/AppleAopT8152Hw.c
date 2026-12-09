@@ -4,7 +4,9 @@
  * AOP audio hardware layer. J813 differences are confined to the board
  * profile (T8152SelectBoard), the ASC v4 mailboxes, T8142BootAop, the t8140
  * ADMAC path, the MCA/LEAP leaves and the four-amp tables; the speakers on
- * J813 never leave MUTE (ntasi_t8142_speaker_output_permitted).
+ * J813 leave MUTE only with SpeakerAudible == 1 and only while
+ * AppleAopT8142SpkProt (V/I-sense thermal model, 75 ms stale-sense watchdog,
+ * hard SpeakerMaxGainDb ceiling) permits it.
  *
  * Implements:
  *   - 12-window _CRS mapping + RO handoff validation + 16 MiB DMA arena
@@ -2410,6 +2412,78 @@ static ULONG T8152ReadSpeakerAudibleRegistry(WDFDEVICE Device)
     return value;
 }
 
+/*
+ * SpeakerMaxGainDb (J813): the hard level ceiling in dB re amp full scale, a
+ * REG_DWORD read as SIGNED (-30 = 0xFFFFFFE2). Service Parameters first, then
+ * Device Parameters. AppleAopT8142SpkProt clamps it to [-60, -20] and treats
+ * a positive value as invalid (default -30), so no value here can open it.
+ */
+/*
+ * SpeakerProtectionModel (J813): the speaker thermal model record that
+ * tools/extract-j813-speaker-model.py derives from this Mac's own speaker
+ * tuning (REG_BINARY, NTASI_J813SP_REC_BYTES). Service Parameters first,
+ * then Device Parameters. Returns the byte count read (0 = absent); a value
+ * of any other size is passed on so the parser reports it.
+ */
+static ULONG T8152ReadSpeakerModel(WDFDEVICE Device, UCHAR *Buf, ULONG BufLen)
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"SpeakerProtectionModel");
+    WDFKEY key = NULL;
+    ULONG got = 0u;
+    ULONG type = 0u;
+    NTSTATUS status;
+    ULONG pass;
+
+    for (pass = 0u; pass < 2u; pass++) {
+        status = (pass == 0u)
+                     ? WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ,
+                                                          WDF_NO_OBJECT_ATTRIBUTES, &key)
+                     : WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES, &key);
+        if (!NT_SUCCESS(status))
+            continue;
+        got = 0u;
+        status = WdfRegistryQueryValue(key, &name, BufLen, Buf, &got, &type);
+        WdfRegistryClose(key);
+        if (status == STATUS_BUFFER_OVERFLOW)
+            return BufLen + 1u; /* too big: the parser refuses the size */
+        if (NT_SUCCESS(status))
+            return (type == REG_BINARY) ? got : BufLen + 1u;
+    }
+    return 0u;
+}
+
+static BOOLEAN T8152ReadSpeakerMaxGainDb(WDFDEVICE Device, LONG *OutDb)
+{
+    WDFKEY key = NULL;
+    ULONG value = 0u;
+    DECLARE_CONST_UNICODE_STRING(name, L"SpeakerMaxGainDb");
+    NTSTATUS status;
+
+    status = WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
+                                                KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        status = WdfRegistryQueryULong(key, &name, &value);
+        WdfRegistryClose(key);
+        if (NT_SUCCESS(status)) {
+            *OutDb = (LONG)value;
+            return TRUE;
+        }
+    }
+    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        status = WdfRegistryQueryULong(key, &name, &value);
+        WdfRegistryClose(key);
+        if (NT_SUCCESS(status)) {
+            *OutDb = (LONG)value;
+            return TRUE;
+        }
+    }
+    *OutDb = 0;
+    return FALSE;
+}
+
 static VOID T8152AmpClearLatches(PNTASI_AOP_T8152_STATE State, UCHAR Addr)
 {
     UCHAR clkCfg = 0x19u;
@@ -2458,7 +2532,8 @@ static NTSTATUS T8152AmpRunScript(PNTASI_AOP_T8152_STATE State, ULONG AmpIdx,
 
 /*
  * May the amps leave MUTE? J804: SpeakerAudible and a valid bop-config, then
- * AppleSpeakerSafetyCore decides. J813: never (AppleAopT8142Core.h).
+ * AppleSpeakerSafetyCore decides. J813: SpeakerAudible == 1 and a valid
+ * bop-config, then AppleAopT8142SpkProt decides (AppleAopT8142Core.h).
  */
 static BOOLEAN T8152SpeakerOutputPermitted(PNTASI_AOP_T8152_STATE State)
 {
@@ -2468,6 +2543,79 @@ static BOOLEAN T8152SpeakerOutputPermitted(PNTASI_AOP_T8152_STATE State)
         return ntasi_t8142_speaker_output_permitted(State->SpeakerAudibleReg, bopValid != FALSE)
                    ? TRUE : FALSE;
     return (State->SpeakerAudibleReg != 0u && bopValid) ? TRUE : FALSE;
+}
+
+static VOID T8152PublishStatusRegistryEx(PNTASI_AOP_T8152_STATE State, BOOLEAN Flush);
+
+/*
+ * Speaker protection dispatch: J804 keeps AppleSpeakerSafetyCore exactly as
+ * before; J813 uses AppleAopT8142SpkProt. "Locked" helpers need DmaLock.
+ */
+static BOOLEAN T8152IsJ813(PNTASI_AOP_T8152_STATE State)
+{
+    return (State->Prof.Board == NtasiAopBoardJ813) ? TRUE : FALSE;
+}
+
+static BOOLEAN T8152SpkTrippedLocked(PNTASI_AOP_T8152_STATE State)
+{
+    if (T8152IsJ813(State))
+        return State->J813Prot.tripped ? TRUE : FALSE;
+    return State->Supervisor.tripped ? TRUE : FALSE;
+}
+
+static PCSTR T8152SpkTripNameLocked(PNTASI_AOP_T8152_STATE State)
+{
+    if (T8152IsJ813(State))
+        return ntasi_j813sp_trip_name(State->J813Prot.trip_mask);
+    return ntasi_spksafe_trip_reason_name(State->Supervisor.trip_mask);
+}
+
+static BOOLEAN T8152SpkRenderPermittedLocked(PNTASI_AOP_T8152_STATE State, ULONGLONG Now)
+{
+    if (T8152IsJ813(State))
+        return ntasi_j813sp_render_permitted(&State->J813Prot, Now) ? TRUE : FALSE;
+    return ntasi_spksafe_render_permitted(&State->Supervisor, Now) ? TRUE : FALSE;
+}
+
+static UCHAR T8152SpkDvcLocked(PNTASI_AOP_T8152_STATE State, ULONG Amp, ULONGLONG Now)
+{
+    if (T8152IsJ813(State))
+        return ntasi_j813sp_dvc(&State->J813Prot, Amp, Now);
+    return ntasi_spksafe_supervisor_dvc(&State->Supervisor, Amp);
+}
+
+static VOID T8152SpkSetOutputActiveLocked(PNTASI_AOP_T8152_STATE State, BOOLEAN Active,
+                                          ULONGLONG Now)
+{
+    if (T8152IsJ813(State))
+        ntasi_j813sp_set_output_active(&State->J813Prot, Active != FALSE, Now);
+    else
+        ntasi_spksafe_supervisor_set_output_active(&State->Supervisor, Active != FALSE, Now);
+}
+
+static VOID T8152SpkOnAmpFaultLocked(PNTASI_AOP_T8152_STATE State, ULONG Amp, UCHAR Ltch0)
+{
+    if (T8152IsJ813(State))
+        ntasi_j813sp_on_amp_fault(&State->J813Prot, Amp, Ltch0);
+    else
+        ntasi_spksafe_supervisor_on_amp_fault(&State->Supervisor, Amp, Ltch0);
+}
+
+static VOID T8152SpkOnDieTempLocked(PNTASI_AOP_T8152_STATE State, ULONG Amp, UCHAR Raw)
+{
+    if (T8152IsJ813(State))
+        ntasi_j813sp_on_die_temp(&State->J813Prot, Amp, Raw);
+    else
+        ntasi_spksafe_supervisor_on_die_temp(&State->Supervisor, Amp, Raw);
+}
+
+/* An amp I2C write that the protection relied on failed. */
+static VOID T8152SpkTripI2cLocked(PNTASI_AOP_T8152_STATE State, ULONG Amp)
+{
+    if (T8152IsJ813(State))
+        ntasi_j813sp_trip(&State->J813Prot, NTASI_J813SP_TRIP_I2C, Amp);
+    else
+        ntasi_spksafe_supervisor_trip(&State->Supervisor, NTASI_SPKSAFE_TRIP_INTERNAL, Amp);
 }
 
 static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
@@ -2588,12 +2736,59 @@ static NTSTATUS T8152AmpsInit(PNTASI_AOP_T8152_STATE State)
                                   ntasi_t8152_j804_speakers,
                                   baseDvc, true, T8152Now100ns());
 
+    if (T8152IsJ813(State)) {
+        /* Hot start, muted, unarmed; model from SpeakerProtectionModel,
+         * ceiling from SpeakerMaxGainDb. No valid model: muted for good. */
+        UCHAR model[NTASI_J813SP_REC_BYTES];
+        ULONG modelLen = T8152ReadSpeakerModel(State->Device, model, sizeof(model));
+
+        State->SpeakerMaxGainDbPresent =
+            T8152ReadSpeakerMaxGainDb(State->Device, &State->SpeakerMaxGainDbReg);
+        WdfSpinLockAcquire(State->DmaLock);
+        ntasi_j813sp_init(&State->J813Prot, (modelLen != 0u) ? model : NULL,
+                          (SIZE_T)modelLen, /* != REC_BYTES: refused unread */
+                          (int32_t)State->SpeakerMaxGainDbReg,
+                          State->SpeakerMaxGainDbPresent != FALSE,
+                          T8152SpeakerOutputPermitted(State) != FALSE,
+                          gainMax, T8152Now100ns());
+        WdfSpinLockRelease(State->DmaLock);
+        T8152_LOG(DPFLTR_INFO_LEVEL,
+                  "J813 speaker protection: model status %u (detail %u), ceiling %d dB "
+                  "(SpeakerMaxGainDb %s %d), authorised=%u",
+                  State->J813Prot.model_status, State->J813Prot.model_detail,
+                  State->J813Prot.ceiling_db,
+                  State->SpeakerMaxGainDbPresent ? "=" : "absent,",
+                  (int)State->SpeakerMaxGainDbReg,
+                  State->J813Prot.authorised ? 1u : 0u);
+    }
+
     State->AmpsReady = TRUE;
     T8152_LOG(DPFLTR_INFO_LEVEL,
               "%ux SN012776 ready (SpeakerAudible=%u, bopValid=%u, dvcFloor=%u, baseDvc=%u)",
               State->Prof.AmpCount, State->SpeakerAudibleReg, bopValid ? 1u : 0u,
               State->EffectiveDvcFloor, baseDvc);
     return STATUS_SUCCESS;
+}
+
+/*
+ * J813: read a DVC write back. The hard level ceiling is this register, so a
+ * write that did not take is a protection failure: trip and drop SDZ.
+ */
+static NTSTATUS T8152J813VerifyDvc(PNTASI_AOP_T8152_STATE State, ULONG Amp, UCHAR Want)
+{
+    UCHAR rb = 0u;
+    NTSTATUS status = T8152AmpReadReg(State, State->Prof.Amps[Amp].i2c_addr,
+                                      NTASI_TAS2764_REG_DVC, &rb);
+
+    if (NT_SUCCESS(status) && rb == Want)
+        return STATUS_SUCCESS;
+    T8152_LOG(DPFLTR_ERROR_LEVEL, "J813 amp %u DVC readback 0x%02x != 0x%02x (status 0x%08x)",
+              Amp, rb, Want, status);
+    WdfSpinLockAcquire(State->DmaLock);
+    ntasi_j813sp_trip(&State->J813Prot, NTASI_J813SP_TRIP_I2C, Amp);
+    WdfSpinLockRelease(State->DmaLock);
+    T8152EmergencyDropSdz(State, "J813 DVC readback mismatch");
+    return STATUS_IO_DEVICE_ERROR;
 }
 
 static NTSTATUS T8152AmpsEnterMuteWithSense(PNTASI_AOP_T8152_STATE State)
@@ -2641,7 +2836,7 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
         UCHAR wantDvc;
 
         WdfSpinLockAcquire(State->DmaLock);
-        wantDvc = ntasi_spksafe_supervisor_dvc(&State->Supervisor, i);
+        wantDvc = T8152SpkDvcLocked(State, i, T8152Now100ns());
         WdfSpinLockRelease(State->DmaLock);
         wantDvc = ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
 
@@ -2655,6 +2850,12 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
         if (!NT_SUCCESS(status)) {
             T8152EmergencyDropSdz(State, "amp output-enable I2C write failed");
             return status;
+        }
+        if (T8152IsJ813(State)) {
+            /* J813: the level ceiling lives in this register; prove it took. */
+            status = T8152J813VerifyDvc(State, i, wantDvc);
+            if (!NT_SUCCESS(status))
+                return status;
         }
         State->AmpDvcCurrent[i] = wantDvc;
     }
@@ -2806,6 +3007,11 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                         (VOID)ntasi_spksafe_supervisor_arm(&st->Supervisor, now100ns);
                     }
                 }
+            } else if (T8152IsJ813(st) && st->AmpsReady) {
+                /* J813: every 1024-frame period of 8 x S16 V/I words feeds the
+                 * model directly (it arms itself after enough quiet periods). */
+                ntasi_j813sp_on_sense(&st->J813Prot, now100ns, ptr,
+                                      NTASI_T8152_SENSE_PERIOD_FRAMES, 48000u);
             }
 
             T8152AdmacSubmitDesc(&st->ChSense, slot);
@@ -2815,7 +3021,14 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
     }
 
     /* Run speaker safety lease watchdog tick right here too! */
-    if (st->AmpsReady && (st->SpeakerRenderRunning || st->Supervisor.output_active)) {
+    if (T8152IsJ813(st)) {
+        /* Every 2 ms: stale sense (> NTASI_J813SP_STALE_MS) or a stopped sense
+         * channel while the amps are ACTIVE trips; any trip drops SDZ now. */
+        if (st->AmpsReady && (st->SpeakerRenderRunning || st->J813Prot.output_active))
+            ntasi_j813sp_tick(&st->J813Prot, now100ns, st->ChSense.Active != FALSE);
+        if (st->J813Prot.tripped && st->AmpsSdzHigh)
+            T8152EmergencyDropSdz(st, ntasi_j813sp_trip_name(st->J813Prot.trip_mask));
+    } else if (st->AmpsReady && (st->SpeakerRenderRunning || st->Supervisor.output_active)) {
         (VOID)ntasi_spksafe_supervisor_tick(&st->Supervisor, now100ns);
         if (st->Supervisor.tripped && st->AmpsSdzHigh) {
             T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
@@ -2830,7 +3043,7 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
             PUCHAR ptr = st->ChSpkr.RingVa + (SIZE_T)slot * st->ChSpkr.PeriodBytes;
             BOOLEAN permitted = T8152SpeakerOutputPermitted(st) &&
                                 st->AmpsOutputActive &&
-                                ntasi_spksafe_render_permitted(&st->Supervisor, now100ns);
+                                T8152SpkRenderPermittedLocked(st, now100ns);
 
             if (permitted && st->StreamHooks[NtasiT8152StreamSpkr] != NULL) {
                 ULONG produced = AppleAopT8152AcxFetchRenderLocked(
@@ -2840,6 +3053,21 @@ static VOID T8152EvtDmaTimer(WDFTIMER Timer)
                     RtlZeroMemory(ptr + (SIZE_T)produced * st->Prof.SpkrFrameBytes,
                                   (SIZE_T)(NTASI_T8152_SPKR_PERIOD_FRAMES - produced) *
                                       st->Prof.SpkrFrameBytes);
+                }
+                if (T8152IsJ813(st)) {
+                    /* What the coils should see, for the sense cross-check:
+                     * least and most attenuation of programmed vs wanted DVC. */
+                    UCHAR lo[NTASI_J813SP_SPEAKERS];
+                    UCHAR hi[NTASI_J813SP_SPEAKERS];
+                    ULONG a;
+                    for (a = 0u; a < NTASI_J813SP_SPEAKERS; a++) {
+                        UCHAR want = ntasi_j813sp_dvc(&st->J813Prot, a, now100ns);
+                        UCHAR have = st->AmpDvcCurrent[a];
+                        lo[a] = (want < have) ? want : have;
+                        hi[a] = (want < have) ? have : want;
+                    }
+                    ntasi_j813sp_on_render(&st->J813Prot, (const int32_t *)ptr,
+                                           NTASI_T8152_SPKR_PERIOD_FRAMES, lo, hi);
                 }
             } else {
                 /* Even when muted (safe dry-run), advance ACX client packets cleanly
@@ -2928,7 +3156,7 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
             if (NT_SUCCESS(T8152AmpReadReg(st, addr, NTASI_TAS2764_REG_TEMP, &tempRaw))) {
                 st->AmpDieTempRaw[i] = tempRaw;
                 WdfSpinLockAcquire(st->DmaLock);
-                ntasi_spksafe_supervisor_on_die_temp(&st->Supervisor, i, tempRaw);
+                T8152SpkOnDieTempLocked(st, i, tempRaw);
                 WdfSpinLockRelease(st->DmaLock);
             }
             if (NT_SUCCESS(T8152AmpReadReg(st, addr, NTASI_TAS2764_REG_INT_LTCH0, &ltch0))) {
@@ -2958,39 +3186,47 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
                                         (ULONG)effectiveLtch0;
                 }
                 WdfSpinLockAcquire(st->DmaLock);
-                ntasi_spksafe_supervisor_on_amp_fault(&st->Supervisor, i, effectiveLtch0);
+                T8152SpkOnAmpFaultLocked(st, i, effectiveLtch0);
                 WdfSpinLockRelease(st->DmaLock);
             }
         }
 
         WdfSpinLockAcquire(st->DmaLock);
-        trippedNow = st->Supervisor.tripped ? TRUE : FALSE;
+        if (T8152IsJ813(st) && st->AmpsReady &&
+            (st->SpeakerRenderRunning || st->J813Prot.output_active)) {
+            /* Second, independent staleness check (the 2 ms DMA timer is the first). */
+            ntasi_j813sp_tick(&st->J813Prot, T8152Now100ns(), st->ChSense.Active != FALSE);
+        }
+        trippedNow = T8152SpkTrippedLocked(st);
         WdfSpinLockRelease(st->DmaLock);
 
         if (trippedNow || st->NeedEmergencyCutoff) {
-            T8152EmergencyDropSdz(st, ntasi_spksafe_trip_reason_name(st->Supervisor.trip_mask));
+            PCSTR why;
+            WdfSpinLockAcquire(st->DmaLock);
+            why = T8152SpkTripNameLocked(st);
+            WdfSpinLockRelease(st->DmaLock);
+            T8152EmergencyDropSdz(st, why);
         } else if (st->SpeakerRenderRunning && T8152SpeakerOutputPermitted(st)) {
             BOOLEAN armed = FALSE;
 
             WdfSpinLockAcquire(st->DmaLock);
             /* Require a fresh sense block within the active lease window before unmuting! */
-            armed = ntasi_spksafe_render_permitted(&st->Supervisor, T8152Now100ns()) ? TRUE : FALSE;
+            armed = T8152SpkRenderPermittedLocked(st, T8152Now100ns());
             WdfSpinLockRelease(st->DmaLock);
 
             if (armed && !st->AmpsOutputActive && st->AmpsSenseArmed) {
                 /* Supervisor armed! Transition MUTE -> ACTIVE (7 ms ramp). */
                 if (NT_SUCCESS(T8152AmpsEnterActive(st))) {
                     WdfSpinLockAcquire(st->DmaLock);
-                    ntasi_spksafe_supervisor_set_output_active(&st->Supervisor, true,
-                                                               T8152Now100ns());
+                    T8152SpkSetOutputActiveLocked(st, TRUE, T8152Now100ns());
                     WdfSpinLockRelease(st->DmaLock);
                 }
             } else if (st->AmpsOutputActive) {
-                /* Push any DVC updates from AppleSpeakerSafetyCore; drop SDZ on write error! */
+                /* Push any DVC updates from the protection; drop SDZ on write error! */
                 for (i = 0u; i < st->Prof.AmpCount; i++) {
                     UCHAR wantDvc;
                     WdfSpinLockAcquire(st->DmaLock);
-                    wantDvc = ntasi_spksafe_supervisor_dvc(&st->Supervisor, i);
+                    wantDvc = T8152SpkDvcLocked(st, i, T8152Now100ns());
                     WdfSpinLockRelease(st->DmaLock);
                     wantDvc = ntasi_t8152_clamp_dvc(wantDvc, st->Handoff.dvc_floor);
 
@@ -2998,10 +3234,11 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
                         NTSTATUS wStatus = T8152AmpWriteReg(st,
                                                             st->Prof.Amps[i].i2c_addr,
                                                             NTASI_TAS2764_REG_DVC, wantDvc);
+                        if (NT_SUCCESS(wStatus) && T8152IsJ813(st))
+                            wStatus = T8152J813VerifyDvc(st, i, wantDvc);
                         if (!NT_SUCCESS(wStatus)) {
                             WdfSpinLockAcquire(st->DmaLock);
-                            ntasi_spksafe_supervisor_trip(&st->Supervisor,
-                                                          NTASI_SPKSAFE_TRIP_INTERNAL, i);
+                            T8152SpkTripI2cLocked(st, i);
                             WdfSpinLockRelease(st->DmaLock);
                             T8152EmergencyDropSdz(st, "DVC I2C write failure");
                             break;
@@ -3010,6 +3247,22 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
                     }
                 }
             }
+        }
+    }
+
+    /* 1b. J813: live protection telemetry in the registry once a second while
+     * the speakers stream, and at once (flushed) when a trip latches. */
+    if (T8152IsJ813(st)) {
+        ULONG tripMask;
+        WdfSpinLockAcquire(st->DmaLock);
+        tripMask = st->J813Prot.trip_mask;
+        WdfSpinLockRelease(st->DmaLock);
+        if (tripMask != st->J813PublishedTripMask) {
+            st->J813PublishedTripMask = tripMask;
+            T8152PublishStatusRegistryEx(st, TRUE);
+        } else if (st->SpeakerRenderRunning &&
+                   (st->WatchdogTicks % NTASI_T8152_J813_PUBLISH_DIVIDER) == 0u) {
+            T8152PublishStatusRegistryEx(st, FALSE);
         }
     }
 
@@ -3310,7 +3563,7 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
 
     case NtasiT8152StreamSpkr: {
         if (!State->SvcSpkr.Attached || !State->AmpsReady || !State->AmpsSdzHigh ||
-            State->Supervisor.tripped) {
+            T8152SpkTrippedLocked(State)) {
             status = STATUS_DEVICE_NOT_READY;
             break;
         }
@@ -3329,6 +3582,10 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
             break;
         }
         State->SenseStagingFrames = 0u;
+        /* J813: cool the model over the idle gap; unarmed until enough fresh,
+         * quiet sense periods arrive with the amps in MUTE. */
+        if (T8152IsJ813(State))
+            ntasi_j813sp_stream_begin(&State->J813Prot, T8152Now100ns());
         WdfSpinLockRelease(State->DmaLock);
 
         status = T8152AopSetHeld(State, &State->SvcSpkr);
@@ -3380,15 +3637,15 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
                     if (nonClock != 0u) {
                         State->AmpLastFault[ampIdx] = nonClock;
                         WdfSpinLockAcquire(State->DmaLock);
-                        ntasi_spksafe_supervisor_on_amp_fault(&State->Supervisor, ampIdx, nonClock);
+                        T8152SpkOnAmpFaultLocked(State, ampIdx, nonClock);
                         WdfSpinLockRelease(State->DmaLock);
                     } else if (ltch0 == 0x04u) {
                         T8152AmpClearLatches(State, addr);
                     }
                 }
             }
-            if (State->Supervisor.tripped) {
-                T8152EmergencyDropSdz(State, ntasi_spksafe_trip_reason_name(State->Supervisor.trip_mask));
+            if (T8152SpkTrippedLocked(State)) {
+                T8152EmergencyDropSdz(State, T8152SpkTripNameLocked(State));
                 status = STATUS_IO_DEVICE_ERROR;
                 goto fail_spkr_pwrd;
             }
@@ -3401,6 +3658,13 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
         if (!NT_SUCCESS(status)) {
             State->StreamDiag[7] = 0x304u;
             goto fail_spkr_pwrd;
+        }
+        /* J813: only now is the V/I sense on (MUTE, ADC settled); earlier
+         * sense periods carried SHUTDOWN-state bus words and are discarded. */
+        if (T8152IsJ813(State)) {
+            WdfSpinLockAcquire(State->DmaLock);
+            ntasi_j813sp_sense_armed(&State->J813Prot);
+            WdfSpinLockRelease(State->DmaLock);
         }
 
         /* Verify TDM clock is LIVE & LOCKED (INT_LIVE0 bit 2 == 0) before draining
@@ -3418,15 +3682,15 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
                     if (nonClock != 0u) {
                         State->AmpLastFault[ampIdx] = nonClock;
                         WdfSpinLockAcquire(State->DmaLock);
-                        ntasi_spksafe_supervisor_on_amp_fault(&State->Supervisor, ampIdx, nonClock);
+                        T8152SpkOnAmpFaultLocked(State, ampIdx, nonClock);
                         WdfSpinLockRelease(State->DmaLock);
                     } else if (ltch0 == 0x04u) {
                         T8152AmpClearLatches(State, addr);
                     }
                 }
             }
-            if (State->Supervisor.tripped) {
-                T8152EmergencyDropSdz(State, ntasi_spksafe_trip_reason_name(State->Supervisor.trip_mask));
+            if (T8152SpkTrippedLocked(State)) {
+                T8152EmergencyDropSdz(State, T8152SpkTripNameLocked(State));
                 status = STATUS_IO_DEVICE_ERROR;
                 goto fail_spkr_pwrd;
             }
@@ -3451,6 +3715,8 @@ NTSTATUS AppleAopT8152StreamStart(PNTASI_AOP_T8152_STATE State,
         T8152McaDown(State);
     fail_spkr:
         WdfSpinLockAcquire(State->DmaLock);
+        if (T8152IsJ813(State))
+            ntasi_j813sp_stream_end(&State->J813Prot, T8152Now100ns());
         T8152ArbRelease(State, State->Prof.ChSense);
         T8152ArbRelease(State, State->Prof.ChSpkr);
         WdfSpinLockRelease(State->DmaLock);
@@ -3539,7 +3805,9 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
         /* Force digital silence on TX1 first while keeping TX1/RX1/TDM clocks alive! */
         WdfSpinLockAcquire(State->DmaLock);
         State->SpeakerRenderRunning = FALSE;
-        ntasi_spksafe_supervisor_set_output_active(&State->Supervisor, false, T8152Now100ns());
+        T8152SpkSetOutputActiveLocked(State, FALSE, T8152Now100ns());
+        if (T8152IsJ813(State))
+            ntasi_j813sp_stream_end(&State->J813Prot, T8152Now100ns());
         WdfSpinLockRelease(State->DmaLock);
 
         /* Safe ramp: ACTIVE -> MUTE (10 ms) -> pre_shutdown + SHUTDOWN(0x82) + post_shutdown (10 ms)
@@ -3574,8 +3842,8 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
                     if (nonClock != 0u) {
                         State->AmpLastFault[ampIdx] = nonClock;
                         WdfSpinLockAcquire(State->DmaLock);
-                        ntasi_spksafe_supervisor_on_amp_fault(&State->Supervisor, ampIdx, nonClock);
-                        if (State->Supervisor.tripped)
+                        T8152SpkOnAmpFaultLocked(State, ampIdx, nonClock);
+                        if (T8152SpkTrippedLocked(State))
                             realFault = TRUE;
                         WdfSpinLockRelease(State->DmaLock);
                     } else if (ltch0 == 0x04u) {
@@ -3584,7 +3852,7 @@ VOID AppleAopT8152StreamStop(PNTASI_AOP_T8152_STATE State,
                 }
             }
             if (realFault) {
-                T8152EmergencyDropSdz(State, ntasi_spksafe_trip_reason_name(State->Supervisor.trip_mask));
+                T8152EmergencyDropSdz(State, T8152SpkTripNameLocked(State));
             }
         }
         break;
@@ -3784,7 +4052,9 @@ VOID AppleAopT8152RecordStreamDiag(PNTASI_AOP_T8152_STATE State,
     WdfRegistryClose(key);
 }
 
-static VOID T8152PublishStatusRegistry(PNTASI_AOP_T8152_STATE State)
+/* The value keeps its V1 name; its Version/Size say which layout it holds.
+ * Flush only for lifecycle points and trips, not the 1 s J813 refresh. */
+static VOID T8152PublishStatusRegistryEx(PNTASI_AOP_T8152_STATE State, BOOLEAN Flush)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, L"AppleAopT8152StatusV1");
     NTASI_AOP_T8152_STATUS_REPORT report;
@@ -3801,9 +4071,14 @@ static VOID T8152PublishStatusRegistry(PNTASI_AOP_T8152_STATE State)
         return;
 
     (VOID)WdfRegistryAssignValue(key, &valueName, REG_BINARY, (ULONG)sizeof(report), &report);
-    if (WdfRegistryWdmGetHandle(key) != NULL)
+    if (Flush && WdfRegistryWdmGetHandle(key) != NULL)
         (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(key));
     WdfRegistryClose(key);
+}
+
+static VOID T8152PublishStatusRegistry(PNTASI_AOP_T8152_STATE State)
+{
+    T8152PublishStatusRegistryEx(State, TRUE);
 }
 
 NTSTATUS AppleAopT8152PrepareHardware(PNTASI_AOP_ADAPTER Adapter,
@@ -4206,6 +4481,95 @@ static VOID T8152FillRenderDiagLocked(PNTASI_AOP_T8152_STATE State,
     D->UnderrunFrames = h->UnderrunFrames;
 }
 
+/* V3: the J813 protection block. Caller holds DmaLock. */
+static VOID T8152FillJ813ProtLocked(PNTASI_AOP_T8152_STATE State,
+                                    PNTASI_AOP_T8152_STATUS_REPORT Report, ULONGLONG Now)
+{
+    const struct ntasi_j813sp *sp = &State->J813Prot;
+    ULONG flags = 0u;
+    ULONG i;
+
+    if (sp->armed)           flags |= 0x01u;
+    if (sp->tripped)         flags |= 0x02u;
+    if (sp->output_active)   flags |= 0x04u;
+    if (sp->stream_running)  flags |= 0x08u;
+    if (ntasi_j813sp_sense_age_ms(sp, Now) <= NTASI_J813SP_STALE_MS)
+        flags |= 0x10u;
+    if (ntasi_j813sp_render_permitted(sp, Now))
+        flags |= 0x20u;
+    if (sp->authorised)      flags |= 0x40u;
+    if (sp->ceiling_request_invalid)
+        flags |= 0x80u;
+    if (sp->model_valid)
+        flags |= 0x100u;
+
+    Report->SpkProtModelVersion = NTASI_J813SP_MODEL_VERSION;
+    Report->SpkProtFlags = flags;
+    Report->SpkProtMuteReasons = ntasi_j813sp_mute_reasons(sp, Now);
+    Report->SpkProtTripMask = sp->trip_mask;
+    Report->SpkProtTripSpeaker = sp->trip_speaker;
+    Report->SpkProtCeilingMdb = (LONG)sp->ceiling_db * 1000;
+    Report->SpkProtCeilingRequestedDb = (LONG)sp->ceiling_requested_db;
+    Report->SpkProtSenseAgeMs = ntasi_j813sp_sense_age_ms(sp, Now);
+    Report->SpkProtStaleLimitMs = NTASI_J813SP_STALE_MS;
+    Report->SpkProtPeriodsSinceStart = sp->periods_since_start;
+    Report->SpkProtSensePeriods = sp->sense_periods;
+    Report->SpkProtSenseFrames = sp->sense_frames;
+    Report->SpkProtDiscardedPeriods = (ULONG)sp->periods_discarded;
+    Report->SpkProtTripPeriod = (ULONG)sp->trip_period;
+    Report->SpkProtTripVRmsUv = ntasi_j813sp_fx_sqrt_micro(sp->trip_e_v);
+    Report->SpkProtTripIRmsUa = ntasi_j813sp_fx_sqrt_micro(sp->trip_e_i);
+    Report->SpkProtTripVPeakLsb = sp->trip_v_peak;
+    Report->SpkProtTripIPeakLsb = sp->trip_i_peak;
+    Report->SpkProtSenseLive = sp->sense_live ? 1u : 0u;
+    Report->SpkProtTripExpectedVRmsUv = ntasi_j813sp_fx_sqrt_micro(sp->trip_win_exp);
+    Report->SpkProtTripMeasuredVRmsUv = ntasi_j813sp_fx_sqrt_micro(sp->trip_win_meas);
+    Report->SpkProtModelStatus = sp->model_status;
+    Report->SpkProtModelDetail = sp->model_detail;
+    Report->SpkProtModelBanks = sp->model.bank_count;
+    Report->SpkProtRampStartMdeg = sp->t_ramp_mdeg;
+    Report->SpkProtMuteMdeg = sp->t_mute_mdeg;
+    Report->SpkProtTripMdeg = sp->t_trip_mdeg;
+    Report->SpkProtAmbientMdeg = sp->t_ambient_mdeg;
+    Report->SpkProtRampAttenMdb = sp->ramp_atten_mdb;
+    Report->SpkProtFullScaleMv = (ULONG)sp->vfs_mv;
+    for (i = 0u; i < 8u; i++)
+        Report->SpkProtModelSha256Prefix[i] = sp->model.source_sha256[i];
+
+    for (i = 0u; i < NTASI_J813SP_SPEAKERS; i++) {
+        const struct ntasi_j813sp_speaker *s = &sp->spk[i];
+        PNTASI_AOP_J813_SPK_LANE l = &Report->SpkProt[i];
+        ULONG role = (ULONG)ntasi_j813sp_speakers[i].role;
+        ULONG bank = sp->model.lane[i].bank;
+        ULONG g = (role == (ULONG)NTASI_J813SP_TWEETER) ? 1u : 0u;
+        UCHAR lf = 0u;
+
+        l->TCoilMdeg = ntasi_j813sp_fx_to_milli_sat(s->net[bank].t_coil);
+        l->TMagnetMdeg = ntasi_j813sp_fx_to_milli_sat(s->net[bank].t_mag);
+        l->TGovernMdeg = ntasi_j813sp_fx_to_milli_sat(s->t_gov);
+        l->THoldMdeg = ntasi_j813sp_fx_to_milli_sat(s->t_hold);
+        l->GainCapMdb = ntasi_j813sp_gain_cap_mdb(sp, i, Now);
+        l->ThermalAttenMdb = sp->group_atten_mdb[g];
+        l->PowerViUw = ntasi_j813sp_fx_to_micro_sat(s->p_vi);
+        l->PowerBoundUw = ntasi_j813sp_fx_to_micro_sat(s->p_bound);
+        l->VRmsUv = ntasi_j813sp_fx_sqrt_micro(s->e_v);
+        l->IRmsUa = ntasi_j813sp_fx_sqrt_micro(s->e_i);
+        l->REffMohm = ntasi_j813sp_fx_to_milli_sat(s->r_eff);
+        l->ZMohm = ntasi_j813sp_fx_sqrt_micro(s->z2) / 1000u;
+        l->ExpectedVRmsUv = ntasi_j813sp_fx_sqrt_micro(s->last_win_exp);
+        l->MeasuredVRmsUv = ntasi_j813sp_fx_sqrt_micro(s->last_win_meas);
+        l->Dvc = ntasi_j813sp_dvc(sp, i, Now);
+        l->Role = (UCHAR)role;
+        if (sp->group_muted[g])
+            lf |= NTASI_AOP_J813_SPK_FLAG_THERMAL_MUTED;
+        if (s->v_seen)
+            lf |= NTASI_AOP_J813_SPK_FLAG_V_SEEN;
+        if (s->i_seen)
+            lf |= NTASI_AOP_J813_SPK_FLAG_I_SEEN;
+        l->Flags = lf;
+    }
+}
+
 VOID AppleAopT8152FillStatusReport(PNTASI_AOP_T8152_STATE State,
                                    PNTASI_AOP_T8152_STATUS_REPORT Report)
 {
@@ -4258,13 +4622,36 @@ VOID AppleAopT8152FillStatusReport(PNTASI_AOP_T8152_STATE State,
     Report->EffectiveDvcFloor = State->EffectiveDvcFloor;
 
     WdfSpinLockAcquire(State->DmaLock);
-    Report->SupervisorTripMask = State->Supervisor.trip_mask;
-    Report->SupervisorTripSpeaker = State->Supervisor.trip_speaker;
-    Report->SupervisorVerdict = (ULONG)ntasi_spksafe_supervisor_verdict(&State->Supervisor);
-    Report->SenseBlocksSeen = State->Supervisor.blocks_seen;
-    Report->SupervisorArmed = State->Supervisor.armed ? 1u : 0u;
-    Report->SupervisorTripped = State->Supervisor.tripped ? 1u : 0u;
-    Report->SupervisorSenseProven = ntasi_spksafe_sense_proven(&State->Supervisor) ? 1u : 0u;
+    if (T8152IsJ813(State)) {
+        /* The V1 supervisor fields describe whichever protection is in charge. */
+        ULONGLONG now = T8152Now100ns();
+        const struct ntasi_j813sp *sp = &State->J813Prot;
+        BOOLEAN proven = TRUE;
+
+        for (i = 0u; i < NTASI_J813SP_SPEAKERS; i++) {
+            if (!sp->spk[i].v_seen || !sp->spk[i].i_seen)
+                proven = FALSE;
+        }
+        Report->SupervisorTripMask = sp->trip_mask;
+        Report->SupervisorTripSpeaker = sp->trip_speaker;
+        Report->SupervisorVerdict =
+            !ntasi_j813sp_render_permitted(sp, now) ? 0u
+            : (sp->group_atten_mdb[0] != 0 || sp->group_atten_mdb[1] != 0 ||
+               sp->group_muted[0] || sp->group_muted[1]) ? 2u : 1u;
+        Report->SenseBlocksSeen = sp->sense_periods;
+        Report->SupervisorArmed = sp->armed ? 1u : 0u;
+        Report->SupervisorTripped = sp->tripped ? 1u : 0u;
+        Report->SupervisorSenseProven = proven ? 1u : 0u;
+        T8152FillJ813ProtLocked(State, Report, now);
+    } else {
+        Report->SupervisorTripMask = State->Supervisor.trip_mask;
+        Report->SupervisorTripSpeaker = State->Supervisor.trip_speaker;
+        Report->SupervisorVerdict = (ULONG)ntasi_spksafe_supervisor_verdict(&State->Supervisor);
+        Report->SenseBlocksSeen = State->Supervisor.blocks_seen;
+        Report->SupervisorArmed = State->Supervisor.armed ? 1u : 0u;
+        Report->SupervisorTripped = State->Supervisor.tripped ? 1u : 0u;
+        Report->SupervisorSenseProven = ntasi_spksafe_sense_proven(&State->Supervisor) ? 1u : 0u;
+    }
 
     Report->HpaiPeriods = State->ChHpai.PeriodsCompleted;
     Report->SpkrPeriods = State->ChSpkr.PeriodsCompleted;
