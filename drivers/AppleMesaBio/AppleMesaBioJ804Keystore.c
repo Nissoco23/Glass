@@ -665,7 +665,7 @@ static int KsProvision(PMESA_J804_BACKEND B, uint8_t *Wrapped, size_t Cap)
     int rc;
 
     if (B->XartStore == NULL || !B->XartStore->writes_enabled) {
-        KsStep(B, 12U, 0U);     /* needs XartWrites=1 */
+        KsStep(B, 12U, 0U);     /* needs xART writes (XartReadOnly unset) */
         return MESA_BIO_EIO;
     }
     if (!NT_SUCCESS(BCryptGenRandom(NULL, secret, sizeof(secret), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) ||
@@ -1229,7 +1229,7 @@ static int KsOpenFreshContext(PMESA_J804_BACKEND B)
     int rc;
 
     if (B->XartStore == NULL || !B->XartStore->writes_enabled) {
-        KsEnrolStep(B, 309U, 0U);   /* catacomb saves need XartWrites=1 */
+        KsEnrolStep(B, 309U, 0U);   /* catacomb saves need xART writes */
         return MESA_BIO_EIO;
     }
     rc = KsSelectContext(B, KS_CONTEXT_SYSTEM);

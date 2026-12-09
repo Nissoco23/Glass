@@ -44,7 +44,7 @@ typedef struct _MESA_J804_BACKEND {
     mesa_xart_store_t      *XartStore;  /* NonPagedPoolNx allocation */
 
     /* Policy & state */
-    ULONG                   XartWritesRequested; /* Registry DWORD XartWrites (default 0) */
+    ULONG                   XartWritesRequested; /* 1 unless registry DWORD XartReadOnly != 0 */
     ULONG                   XartGuardLevel;      /* Registry DWORD XartGuardLevel (1..2)  */
     BOOLEAN                 HwMapped;
     BOOLEAN                 SepAttached;

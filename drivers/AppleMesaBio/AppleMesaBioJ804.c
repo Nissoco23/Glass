@@ -5,8 +5,8 @@
  * Implements:
  *   - 5-window ACPI resource mapping (MmMapIoSpaceEx, non-executable)
  *   - Paired 64-bit SEP post-office mailbox transport & inline xARM service
- *   - J8XART HVC client with xart_guard-protected writes by default
- *     (XartWrites == 1) and a strictly read-only mode (XartWrites == 0)
+ *   - J8XART HVC client with xart_guard-protected writes by default and a
+ *     strictly read-only mode (registry DWORD XartReadOnly != 0)
  *   - Apple SPI2 (spi-1,spimc) polled controller with 20 ns HW CS & mode 2
  *   - Mesa V3 (0x3356) power-cycle, nonce-session authentication, patch load,
  *     encrypted parameter exchange, and runtime calibration/MSRK loading
@@ -194,7 +194,12 @@ MesaJ804ReadRegistryPolicy(
     WDFKEY key = NULL;
     NTSTATUS st;
     ULONG val = 0;
-    DECLARE_CONST_UNICODE_STRING(valWrites, L"XartWrites");
+    /*
+     * Opt-out only. The legacy "XartWrites" value is deliberately not read:
+     * INFs up to 0.1.14 wrote XartWrites = 0 on every install, so a stored 0
+     * cannot be told apart from an administrator's choice.
+     */
+    DECLARE_CONST_UNICODE_STRING(valReadOnly, L"XartReadOnly");
     DECLARE_CONST_UNICODE_STRING(valGuard,  L"XartGuardLevel");
 
     /* Default: guarded writes (enrolment needs them), guard level 1. */
@@ -206,8 +211,8 @@ MesaJ804ReadRegistryPolicy(
     if (!NT_SUCCESS(st))
         return;
 
-    if (NT_SUCCESS(WdfRegistryQueryULong(key, &valWrites, &val)))
-        B->XartWritesRequested = (val != 0U) ? 1U : 0U;
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &valReadOnly, &val)) && val != 0U)
+        B->XartWritesRequested = 0U;
 
     if (NT_SUCCESS(WdfRegistryQueryULong(key, &valGuard, &val))) {
         /* Never permit guard level 0 on J804 multi-OS gigalocker. */
@@ -349,7 +354,7 @@ MesaJ804XartArmWritesCb(void *Ctx)
 {
     PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Ctx;
 
-    /* Hard gate: Stage 1 (XartWrites == 0) must NEVER invoke ARM_WRITES. */
+    /* Hard gate: read-only mode (XartReadOnly != 0) must NEVER invoke ARM_WRITES. */
     if (B == NULL || B->XartWritesRequested == 0U)
         return MESA_BIO_EIO;
 
@@ -371,7 +376,7 @@ MesaJ804XartWriteBlockCb(void *Ctx, uint32_t BlockIndex,
     PUCHAR stageVa;
     BOOLEAN ok;
 
-    /* Hard gate: Stage 1 (XartWrites == 0) must NEVER invoke WRITE_BLOCK. */
+    /* Hard gate: read-only mode (XartReadOnly != 0) must NEVER invoke WRITE_BLOCK. */
     if (B == NULL || B->ArenaWin.Va == NULL ||
         B->XartWritesRequested == 0U ||
         B->XartStore == NULL || !B->XartStore->writes_armed ||

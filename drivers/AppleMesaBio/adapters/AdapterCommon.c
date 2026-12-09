@@ -8,23 +8,39 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Bring-up trace: one line per adapter call, to C:\ProgramData\AuroraMesaBio.log (no biometric data). */
+#ifdef MESA_ADAPTER_TRACE
+/*
+ * Bring-up trace, compiled in only with -DMESA_ADAPTER_TRACE (never in a
+ * release build): one line per adapter call (name and HRESULT, no biometric
+ * data) appended to %SystemRoot%\ServiceState\AppleMesaBio\adapter-trace.log.
+ * That folder carries the driver's SYSTEM-only protected DACL. The file is
+ * opened without following reparse points and is not grown past 1 MiB.
+ */
 void
 MesaTrace(const char *What, HRESULT Hr)
 {
+    char path[MAX_PATH];
     char line[160];
     SYSTEMTIME t;
     DWORD n = 0;
-    HANDLE h = CreateFileA("C:\\ProgramData\\AuroraMesaBio.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    LARGE_INTEGER size;
+    UINT dirLen = GetSystemWindowsDirectoryA(path, MAX_PATH);
+    if (dirLen == 0U || dirLen + 48U >= MAX_PATH)
+        return;
+    lstrcatA(path, "\\ServiceState\\AppleMesaBio\\adapter-trace.log");
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h == INVALID_HANDLE_VALUE)
         return;
-    GetLocalTime(&t);
-    int len = wsprintfA(line, "%02u:%02u:%02u.%03u %s 0x%08lx\r\n", t.wHour, t.wMinute, t.wSecond,
-                        t.wMilliseconds, What, (unsigned long)Hr);
-    WriteFile(h, line, (DWORD)len, &n, NULL);
+    if (GetFileSizeEx(h, &size) && size.QuadPart < (1LL << 20)) {
+        GetLocalTime(&t);
+        int len = wsprintfA(line, "%02u:%02u:%02u.%03u %s 0x%08lx\r\n", t.wHour, t.wMinute,
+                            t.wSecond, t.wMilliseconds, What, (unsigned long)Hr);
+        WriteFile(h, line, (DWORD)len, &n, NULL);
+    }
     CloseHandle(h);
 }
+#endif
 
 HRESULT
 MesaBioControl(
@@ -67,11 +83,13 @@ MesaBioControl(
                          &returned, NULL);
     if (!ok)
         hr = HRESULT_FROM_WIN32(GetLastError());
+#ifdef MESA_ADAPTER_TRACE
     {
         char what[48];
         wsprintfA(what, "  ioctl ctrl 0x%lx", (unsigned long)ControlCode);
         MesaTrace(what, hr);
     }
+#endif
 
     if (BytesReturned != NULL)
         *BytesReturned = returned;
