@@ -1,0 +1,231 @@
+Subject: [PATCH] d3d11: emulate target-independent rasterization coverage
+
+ForcedSampleCount > 1 with a single-sample render target bound (D3D11.1
+TIR, which Direct2D uses for antialiased path geometry on FL11_1) was
+rasterized at one sample, so SV_Coverage held 1 bit of N and D2D drew
+every such shape at 1/N opacity (6% at N=16). Vulkan has no mixed-sample raster on Honeykrisp, so a covered pixel
+now reports the full N-bit mask (spec constant 1): exact interiors,
+aliased edges. DXVK_AURORA_TIR_COVERAGE=0 or d3d11.emulateTirCoverage =
+False restores the old behaviour.
+
+PromoteDesc(D3D11_RASTERIZER_DESC1) also zeroed ForcedSampleCount, and
+Triton creates every rasterizer state through CreateRasterizerState1, so
+the context never saw TIR at all; it is now kept, as the DESC2 path
+already did. setSpecConstants also takes a dword
+count, not a byte count. The shader cache version gains "+aurora-tir1"
+so caches holding the old lowering are discarded.
+---
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index c7fa610..5a3f939 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -3449,11 +3449,33 @@ namespace dxvk {
+         specData.sampleCount = 1u;
+     }
+ 
++    // Aurora: target-independent rasterization with a render target bound
++    // (ForcedSampleCount > 1, single-sample attachments) is rasterized at one
++    // sample. Report a full coverage mask for covered pixels; see the
++    // SV_Coverage rewrite in d3d11_shader.cpp.
++    uint32_t forced = m_state.rs.state
++      ? m_state.rs.state->Desc().ForcedSampleCount
++      : 0u;
++
++    if (m_state.om.sampleCount == 1u && forced > 1u && forced <= 16u
++     && m_parent->GetOptions()->emulateTirCoverage)
++      specData.coverageMask = (1u << forced) - 1u;
++
++    if (forced > 1u) {
++      static std::atomic<uint32_t> s_logged = { 0u };
++
++      if (s_logged++ < 8u) {
++        Logger::info(str::format("D3D11: ForcedSampleCount=", forced,
++          " omSampleCount=", m_state.om.sampleCount,
++          " tirCoverageMask=0x", std::hex, specData.coverageMask));
++      }
++    }
++
+     EmitCs([
+       cSpecData = specData
+     ] (DxvkContext* ctx) {
+       ctx->setSpecConstants(VK_PIPELINE_BIND_POINT_GRAPHICS,
+-        0u, sizeof(cSpecData), &cSpecData);
++        0u, sizeof(cSpecData) / sizeof(uint32_t), &cSpecData);
+     });
+   }
+ 
+diff --git a/src/d3d11/d3d11_options.cpp b/src/d3d11/d3d11_options.cpp
+index adf426d..764ffc1 100644
+--- a/src/d3d11/d3d11_options.cpp
++++ b/src/d3d11/d3d11_options.cpp
+@@ -1,3 +1,4 @@
++#include "../util/util_env.h"
+ #include "../util/util_math.h"
+ 
+ #include "d3d11_options.h"
+@@ -14,6 +15,8 @@ namespace dxvk {
+ 
+   D3D11Options::D3D11Options(const Config& config) {
+     this->forceComputeLdsBarriers = config.getOption<bool>("d3d11.forceComputeLdsBarriers", false);
++    this->emulateTirCoverage    = config.getOption<bool>("d3d11.emulateTirCoverage", true)
++      && env::getEnvVar("DXVK_AURORA_TIR_COVERAGE") != "0";
+     this->forceComputeUavBarriers = config.getOption<bool>("d3d11.forceComputeUavBarriers", false);
+     this->relaxedBarriers       = config.getOption<bool>("d3d11.relaxedBarriers", false);
+     this->relaxedGraphicsBarriers = config.getOption<bool>("d3d11.relaxedGraphicsBarriers", false);
+diff --git a/src/d3d11/d3d11_options.h b/src/d3d11/d3d11_options.h
+index 3bf1e5e..9fd0f97 100644
+--- a/src/d3d11/d3d11_options.h
++++ b/src/d3d11/d3d11_options.h
+@@ -20,6 +20,11 @@ namespace dxvk {
+     /// without explicit synchronization.
+     bool forceComputeLdsBarriers = false;
+ 
++    /// Aurora: emulate target-independent rasterization coverage (see
++    /// D3D11SpecData::coverageMask). Disabled by DXVK_AURORA_TIR_COVERAGE=0,
++    /// which the Triton UMD sets from driver key AgxwTirCoverageOff=1.
++    bool emulateTirCoverage = true;
++
+     /// Force UAV synchronization insided compute shaders
+     ///
+     /// Workaround for compute shaders that access overlapping
+diff --git a/src/d3d11/d3d11_rasterizer.cpp b/src/d3d11/d3d11_rasterizer.cpp
+index 558f3e3..bc20906 100644
+--- a/src/d3d11/d3d11_rasterizer.cpp
++++ b/src/d3d11/d3d11_rasterizer.cpp
+@@ -163,7 +163,10 @@ namespace dxvk {
+     dstDesc.ScissorEnable         = pSrcDesc->ScissorEnable;
+     dstDesc.MultisampleEnable     = pSrcDesc->MultisampleEnable;
+     dstDesc.AntialiasedLineEnable = pSrcDesc->AntialiasedLineEnable;
+-    dstDesc.ForcedSampleCount     = 0;
++    // Aurora: keep ForcedSampleCount. The D3D11.1 DDI (Triton) creates every
++    // rasterizer state through CreateRasterizerState1, and dropping it here
++    // hid target-independent rasterization from the context entirely.
++    dstDesc.ForcedSampleCount     = pSrcDesc->ForcedSampleCount;
+     dstDesc.ConservativeRaster    = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+     return dstDesc;
+   }
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index e50d360..245803b 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -118,6 +118,7 @@ namespace dxvk {
+ 
+       ir::SsaDef pushData = {};
+       ir::SsaDef specSampleCount = {};
++      ir::SsaDef specCoverageMask = {};
+ 
+       switch (shaderStage) {
+         case ir::ShaderStage::eHull: {
+@@ -162,12 +163,60 @@ namespace dxvk {
+             rewriteBuiltIn(builder, inputDef, pushData);
+           } break;
+ 
++          case ir::BuiltIn::eSampleMask: {
++            // Aurora: target-independent rasterization emulation. Vulkan
++            // cannot rasterize at ForcedSampleCount samples into a
++            // single-sample attachment without mixed-sample extensions, so
++            // the draw runs at one sample and SV_Coverage would report one
++            // bit of N. Direct2D computes path coverage as countbits(SV_Coverage)/N,
++            // which drew every TIR-rendered shape at 1/N opacity. When the
++            // context sets coverageMask (spec id 1), a covered pixel reports
++            // that full mask instead: interiors are exact, edges are aliased.
++            if (shaderStage != ir::ShaderStage::ePixel)
++              break;
++
++            if (!specCoverageMask) {
++              specCoverageMask = builder.add(ir::Op::DclSpecConstant(
++                ir::ScalarType::eU32, entryPoint, 1u, 0u));
++              builder.add(ir::Op::DebugName(specCoverageMask, "vTirCoverage"));
++            }
++
++            rewriteCoverageIn(builder, inputDef, specCoverageMask);
++          } break;
++
+           default:
+             break;
+         }
+       }
+     }
+ 
++    static void rewriteCoverageIn(dxbc_spv::ir::Builder& builder, dxbc_spv::ir::SsaDef inputDef, dxbc_spv::ir::SsaDef maskDef) {
++      using namespace dxbc_spv;
++
++      small_vector<ir::SsaDef, 32u> uses;
++      builder.getUses(inputDef, uses);
++
++      for (auto use : uses) {
++        auto useOp = builder.getOp(use);
++
++        if (useOp.getOpCode() != ir::OpCode::eInputLoad)
++          continue;
++
++        auto type = useOp.getType();
++
++        if (type != ir::Type(ir::ScalarType::eU32))
++          continue;
++
++        // load' = load; result = (load' != 0 && mask != 0) ? mask : load'
++        auto zero = builder.makeConstant(0u);
++        auto load = builder.addBefore(use, useOp);
++        auto covered = builder.addBefore(use, ir::Op::INe(ir::ScalarType::eBool, load, zero));
++        auto active = builder.addBefore(use, ir::Op::INe(ir::ScalarType::eBool, maskDef, zero));
++        auto both = builder.addBefore(use, ir::Op::BAnd(ir::ScalarType::eBool, covered, active));
++        builder.rewriteOp(use, ir::Op::Select(type, both, maskDef, load));
++      }
++    }
++
+     static void rewriteBuiltIn(dxbc_spv::ir::Builder& builder, dxbc_spv::ir::SsaDef oldDef, dxbc_spv::ir::SsaDef newDef) {
+       using namespace dxbc_spv;
+ 
+diff --git a/src/d3d11/d3d11_shader.h b/src/d3d11/d3d11_shader.h
+index b7cb6be..aedf880 100644
+--- a/src/d3d11/d3d11_shader.h
++++ b/src/d3d11/d3d11_shader.h
+@@ -36,6 +36,10 @@ namespace dxvk {
+   /** Specialization constants */
+   struct D3D11SpecData {
+     uint32_t sampleCount = 0u;
++    /// Aurora: SV_Coverage seen by the pixel shader for a covered pixel when
++    /// target-independent rasterization (ForcedSampleCount > 1 with a
++    /// single-sample render target) is emulated at one sample. 0 = off.
++    uint32_t coverageMask = 0u;
+   };
+ 
+   /**
+diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
+index 124f7a0..039d29d 100644
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -1,6 +1,11 @@
+ #include <iomanip>
+ #include <version.h>
+ 
++// Aurora: cached shaders embed the lowered IR, so a patch that changes shader
++// lowering must invalidate caches written by an earlier build of the same
++// DXVK version (0022: SV_Coverage rewrite for TIR emulation).
++#define AURORA_SHADER_CACHE_VERSION DXVK_VERSION "+aurora-tir1"
++
+ #include "dxvk_shader_cache.h"
+ 
+ #include "../util/util_time.h"
+@@ -186,7 +191,7 @@ namespace dxvk {
+ 
+     LutHeader header = { };
+     header.magic = { 'D', 'X', 'V', 'K' };
+-    header.versionString = DXVK_VERSION;
++    header.versionString = AURORA_SHADER_CACHE_VERSION;
+ 
+     if (!writeHeader(m_lutFile, header)) {
+       Logger::warn(str::format("Failed to write cache header: ", path + m_filePaths.lutFile));
+@@ -209,9 +214,9 @@ namespace dxvk {
+       return false;
+     }
+ 
+-    if (header.versionString != DXVK_VERSION) {
++    if (header.versionString != AURORA_SHADER_CACHE_VERSION) {
+       Logger::warn(str::format("Cache was created with DXVK version ", header.versionString,
+-        ", but current version is ", DXVK_VERSION, ". Discarding old cache."));
++        ", but current version is ", AURORA_SHADER_CACHE_VERSION, ". Discarding old cache."));
+       return false;
+     }
+ 

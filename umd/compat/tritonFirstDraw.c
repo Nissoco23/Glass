@@ -41,6 +41,7 @@ static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
 static LONG g_fd_lines;
 static LONG g_fd_env_set;                /* this DLL set FD_ENV (tail SET) */
+static DWORD g_fd_tir_coverage_off;      /* AgxwTirCoverageOff, 0 if absent */
 
 /* One admission switch: the input tritonFdGateDecide() takes. */
 static struct triton_fd_dword
@@ -109,6 +110,10 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                        &g_fd_test_status, &g_fd_test_raw);
         g_fd_all = tritonFdReadSwitch(key, L"AgxwFirstDrawAll",
                                       &g_fd_all_status, &g_fd_all_raw);
+        size = sizeof(g_fd_tir_coverage_off);
+        if (RegGetValueW(key, NULL, L"AgxwTirCoverageOff", RRF_RT_REG_DWORD,
+                         NULL, &g_fd_tir_coverage_off, &size) != ERROR_SUCCESS)
+            g_fd_tir_coverage_off = 0u;
         RegCloseKey(key);
     }
     g_fd_status = status;
@@ -499,6 +504,13 @@ tritonFirstDrawGate(void)
                 "crt=1", who, AGXW_AGREE_SWITCH_ON, FD_ENV,
                 env == TRITON_FD_ENV_KEPT ? "kept (set earlier by this DLL)"
                                           : "set");
+    /* DXVK patch 0022 emulates target-independent rasterization coverage
+     * (ForcedSampleCount with a single-sample RTV) unless told otherwise;
+     * driver key AgxwTirCoverageOff=1 restores the old 1-of-N coverage. The
+     * backend reads its options at device creation, after this point. */
+    if (g_fd_tir_coverage_off == 1u &&
+        SetEnvironmentVariableA("DXVK_AURORA_TIR_COVERAGE", "0"))
+        tritonFdLog("gate: AgxwTirCoverageOff=1, DXVK TIR coverage emulation off");
     if (verdict == TRITON_FD_ADMIT_DWM)
         tritonFdSetEars(1);
     else if (verdict == TRITON_FD_ADMIT_TEST)
