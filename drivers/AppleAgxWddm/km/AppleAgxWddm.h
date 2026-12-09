@@ -4286,6 +4286,20 @@ typedef struct _AGXW_ADAPTER {
     LONG PagingSinglePageFallbackFirstCount;
     LONG PagingSinglePageFallbackReserved;
     LONG64 PagingSinglePageFallbackFirstVa;
+    /* AgxwScanoutPrimaryOnly (driver key DWORD, default 1). Which allocations
+     * DCP may be pointed at. Only a primary (direct-scanout or standard) is
+     * tight-linear BGRA whose bytes the display path can prove; an ordinary
+     * shared texture is optimal/twiddled, possibly lossless-compressed, and
+     * its GPU writes live in shadow pages the display does not resolve.
+     *   0  old behaviour: MPO accepts any full-screen BGRA allocation.
+     *   1  the MPO checks (2.1, 2, 3) accept primaries only.
+     *   2  as 1, and a SetVidPnSourceAddress naming a non-primary is mapped
+     *      as an unscannable view (the flip completes retained or drops, as
+     *      any unscannable view does) -- diagnostic only.
+     * DisplayNonPrimaryScanoutCount counts flips that named a non-primary,
+     * whatever the policy. */
+    volatile LONG TunableScanoutPrimaryOnly;
+    volatile LONG DisplayNonPrimaryScanoutCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4702,8 +4716,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8;
  * -> 0x5bec8 for UmaDedicatedVramSize (8 B) appended at 0x5bec0;
  * -> 0x5bef8 (+0x30) for ntasi_asc_ops v8 post-office callbacks (d897b894:
- *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bf10u,
+ *    +0x18 in Display.Rtkit and +0x18 in GPU Rtkit);
+ * -> 0x5bf18 for TunableScanoutPrimaryOnly (4 B) and
+ *    DisplayNonPrimaryScanoutCount (4 B) appended at 0x5bf10. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bf18u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5baf8u &&
