@@ -92,6 +92,8 @@
 #define MESA_J804_CAPTURE_TIMEOUT_MS    30000U
 #define MESA_J804_MBOX_TIMEOUT_MS       2000U
 #define MESA_J804_SBIO_TIMEOUT_MS       5000U
+#define MESA_J804_REBRINGUP_MS          20000U
+#define MESA_J804_LIFT_WAIT_MS          30000U
 #define MESA_J804_SENSOR_OFF_MS         10U
 #define MESA_J804_SENSOR_ON_MS          7U
 #define MESA_J804_FW_MAX_BYTES          (2U * 1024U * 1024U)
@@ -109,7 +111,7 @@ static volatile LONG g_J804WarmShmemSent = 0;
 /* Timing & logging helpers (no sensitive data ever logged)            */
 /* ------------------------------------------------------------------ */
 
-static ULONGLONG MesaJ804NowMs(void)
+ULONGLONG MesaJ804NowMs(void)
 {
     return KeQueryInterruptTime() / 10000ULL;
 }
@@ -119,7 +121,7 @@ static uint64_t MesaJ804NowNs(void)
     return KeQueryInterruptTime() * 100ULL;
 }
 
-static VOID MesaJ804SleepMs(ULONG Ms)
+VOID MesaJ804SleepMs(ULONG Ms)
 {
     LARGE_INTEGER interval;
 
@@ -129,7 +131,7 @@ static VOID MesaJ804SleepMs(ULONG Ms)
     (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
-static VOID MesaJ804LogMsg(PMESA_J804_BACKEND B, const char *Msg)
+VOID MesaJ804LogMsg(PMESA_J804_BACKEND B, const char *Msg)
 {
     if (B != NULL && B->base.host != NULL && B->base.host->log != NULL)
         B->base.host->log(B->base.host_ctx, Msg);
@@ -825,7 +827,7 @@ MesaJ804SpiXfer2(PMESA_J804_BACKEND B, const uint8_t *Tx, size_t TxLen,
 /* SEP Post-Office Mailbox (Window 0: paired 64-bit accesses)          */
 /* ------------------------------------------------------------------ */
 
-static int
+int
 MesaJ804MboxSend(PMESA_J804_BACKEND B, mesa_j804_msg_t Msg)
 {
     volatile ULONG   *statusReg = (volatile ULONG *)((PUCHAR)B->MboxWin.Va + MESA_J804_MBOX_STATUS);
@@ -1010,7 +1012,7 @@ MesaJ804DispatchMsg(PMESA_J804_BACKEND B, mesa_j804_msg_t Msg)
     }
 }
 
-static ULONG
+ULONG
 MesaJ804PumpMailbox(PMESA_J804_BACKEND B, ULONG MaxMsgs)
 {
     ULONG count = 0U;
@@ -1133,8 +1135,27 @@ MesaJ804SbioTakeHeader(PMESA_J804_BACKEND B, uint8_t Marker,
     return MESA_BIO_OK;
 }
 
+static VOID MesaJ804CapNote(PMESA_J804_BACKEND B, uint32_t Step, int Rc);
+static int MesaJ804SbioTransferRaw(PMESA_J804_BACKEND B, uint16_t Opcode, const uint8_t *TxPayload,
+                                   size_t TxLen, uint32_t *SbioErrOut, uint8_t *RxBuf,
+                                   size_t RxCap, size_t *RxLenOut);
+
+int
+MesaJ804SbioTransfer(PMESA_J804_BACKEND B, uint16_t Opcode, const uint8_t *TxPayload, size_t TxLen,
+                     uint32_t *SbioErrOut, uint8_t *RxBuf, size_t RxCap, size_t *RxLenOut)
+{
+    uint32_t err = 0xFFFFFFFFU;
+    int rc = MesaJ804SbioTransferRaw(B, Opcode, TxPayload, TxLen, &err, RxBuf, RxCap, RxLenOut);
+    B->DiagLastSbioOp  = Opcode;
+    B->DiagLastSbioErr = err;
+    B->DiagLastSbioRc  = (uint32_t)rc;
+    if (SbioErrOut != NULL)
+        *SbioErrOut = err;
+    return rc;
+}
+
 static int
-MesaJ804SbioTransfer(
+MesaJ804SbioTransferRaw(
     _In_      PMESA_J804_BACKEND B,
     _In_      uint16_t           Opcode,
     _In_opt_  const uint8_t     *TxPayload,
@@ -1337,7 +1358,7 @@ MesaJ804SbioTransfer(
     }
 }
 
-static int
+int
 MesaJ804SbioCallOk(PMESA_J804_BACKEND B, uint16_t Opcode,
                    const uint8_t *Tx, size_t TxLen,
                    uint8_t *Rx, size_t RxCap, size_t *RxLenOut)
@@ -1353,7 +1374,7 @@ MesaJ804SbioCallOk(PMESA_J804_BACKEND B, uint16_t Opcode,
 /* SCRD & SKS exchanges                                                */
 /* ------------------------------------------------------------------ */
 
-static int
+int
 MesaJ804ScrdCall(PMESA_J804_BACKEND B, const uint8_t *Cmd, size_t CmdLen,
                  uint8_t *RxBuf, size_t RxCap, size_t *RxLenOut, int32_t *StatusOut)
 {
@@ -1598,6 +1619,7 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
     io.arm_writes         = MesaJ804XartArmWritesCb;
     io.load_owned_list    = MesaJ804LoadOwnedListCb;
     io.append_owned_entry = MesaJ804AppendOwnedEntryCb;
+    io.save_previous      = MesaJ804KsSaveXartPrevious;
 
     rc = mesa_xart_store_open(B->XartStore, &io,
                               (uint32_t)hvcBlocks,
@@ -1784,6 +1806,7 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
     size_t framed_len = 0U;
     size_t rx_len = 0U;
     uint32_t sbio_err = 0U;
+    BOOLEAN held;
     ULONG i;
     int rc;
 
@@ -1813,9 +1836,12 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
         B->SensorState = MESA_BIO_SENSOR_NOT_CALIBRATED;
         return rc;
     }
+    held = B->SensorHeld;
     rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_PLATFORM_IDENTITY,
                             platform_id, sizeof(platform_id), NULL, 0U, NULL);
     mesa_secure_zero(platform_id, sizeof(platform_id));
+    /* Held from submission on: a lost reply does not mean the enclave ignored it. */
+    B->SensorHeld = TRUE;
     if (rc != MESA_BIO_OK)
         return rc;
 
@@ -1824,6 +1850,17 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
         mesa_le16_write(id_le, ident);
         rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_REGISTER_SENSOR,
                                 id_le, sizeof(id_le), NULL, 0U, NULL);
+        if (rc != MESA_BIO_OK)
+            return rc;
+    }
+
+    /*
+     * Re-registration (Linux registration::plan for a nonce-session sensor):
+     * once this driver has held the sensor, CLEAR_STATE the enclave's previous
+     * registration, or it refuses the new SESSION_SHARE with status 1.
+     */
+    if (held) {
+        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_CLEAR_STATE, NULL, 0U, NULL, 0U, NULL);
         if (rc != MESA_BIO_OK)
             return rc;
     }
@@ -2041,7 +2078,7 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
 
     /* MODULE_CHALLENGE (0x31) -> SPI 0x55 -> read 0x4B/0x4F -> MODULE_COMMIT (0x32) */
     B->DiagSepStep = 29U;
-    {
+    if (!B->Calibrated) {   /* Linux calibrate_sensor runs once; later bring-ups skip it */
         static const uint32_t kModLens[2] = {
             MESA_SENSOR_MODULE_REPLY_LEN0, MESA_SENSOR_MODULE_REPLY_LEN1
         };
@@ -2080,7 +2117,7 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
 
     /* LOAD_CALIBRATION (0x5B, source=6) from aurora-firmware\apple\mesacal-j804.bin */
     B->DiagSepStep = 30U;
-    {
+    if (!B->Calibrated) {
         PVOID calBuf = NULL;
         SIZE_T calLen = 0U;
         uint8_t *payload = NULL;
@@ -2127,6 +2164,7 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
 
     B->SensorReady = TRUE;
     B->SensorState = MESA_BIO_SENSOR_READY;
+    B->LastBringupMs = MesaJ804NowMs();
     MesaJ804LogMsg(B, "j804: Mesa V3 sensor calibrated and ready");
     return MESA_BIO_OK;
 }
@@ -2141,7 +2179,6 @@ MesaJ804RefreshSlots(PMESA_J804_BACKEND B)
     mesa_j804_identity_v1_t ids[MESA_BIO_MAX_SLOTS];
     size_t rx_len = 0U;
     size_t count = 0U;
-    size_t i;
     int rc;
 
     if (!B->SbioReady)
@@ -2159,11 +2196,43 @@ MesaJ804RefreshSlots(PMESA_J804_BACKEND B)
     if (rc != MESA_BIO_OK)
         return rc;
 
-    RtlZeroMemory(B->SlotMap, sizeof(B->SlotMap));
-    for (i = 0U; i < count && i < MESA_BIO_MAX_SLOTS; i++) {
-        B->SlotMap[i].Valid = TRUE;
-        RtlCopyMemory(B->SlotMap[i].Uuid, ids[i].uuid, 16U);
+    /*
+     * Keep each enclave identity in the slot it already has (the Windows index
+     * refers to slots); drop identities no longer listed; put new ones in the
+     * lowest free slot. List order alone is not stable across enrolments.
+     */
+    {
+        MESA_J804_SLOT_MAP next[MESA_BIO_MAX_SLOTS];
+        size_t s2, j;
+
+        RtlZeroMemory(next, sizeof(next));
+        for (s2 = 0U; s2 < MESA_BIO_MAX_SLOTS; s2++) {
+            if (!B->SlotMap[s2].Valid)
+                continue;
+            for (j = 0U; j < count; j++) {
+                if (RtlCompareMemory(B->SlotMap[s2].Uuid, ids[j].uuid, 16U) == 16U) {
+                    next[s2] = B->SlotMap[s2];
+                    break;
+                }
+            }
+        }
+        for (j = 0U; j < count; j++) {
+            BOOLEAN known = FALSE;
+            for (s2 = 0U; s2 < MESA_BIO_MAX_SLOTS && !known; s2++)
+                known = next[s2].Valid &&
+                        RtlCompareMemory(next[s2].Uuid, ids[j].uuid, 16U) == 16U;
+            for (s2 = 0U; s2 < MESA_BIO_MAX_SLOTS && !known; s2++) {
+                if (!next[s2].Valid) {
+                    next[s2].Valid = TRUE;
+                    RtlCopyMemory(next[s2].Uuid, ids[j].uuid, 16U);
+                    known = TRUE;
+                }
+            }
+        }
+        RtlCopyMemory(B->SlotMap, next, sizeof(next));
+        mesa_secure_zero(next, sizeof(next));
     }
+    mesa_secure_zero(ids, sizeof(ids));
     return MESA_BIO_OK;
 }
 
@@ -2203,10 +2272,15 @@ MesaJ804CloseAcm(PMESA_J804_BACKEND B)
 static VOID
 MesaJ804CompleteCapture(PMESA_J804_BACKEND B, const mesa_bio_result_t *Res)
 {
+    B->DiagCapVerdict = (uint32_t)Res->verdict;
+    B->DiagCapReject  = (uint32_t)Res->reject_detail;
+    MesaJ804CapNote(B, B->DiagCapStep, (int)B->DiagCapRc);
     B->CaptureArmed = FALSE;
     (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_pause_capture);
     if (B->CapturePurpose != MESA_BIO_PURPOSE_ENROLL) {
-        (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_MATCH_CANCEL, NULL, 0U, NULL, 0U, NULL);
+        if (B->MatchOpen)
+            (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_MATCH_CANCEL, NULL, 0U, NULL, 0U, NULL);
+        B->MatchOpen = FALSE;
         MesaJ804CloseAcm(B);
     }
     if (B->base.host != NULL && B->base.host->complete != NULL)
@@ -2223,12 +2297,19 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
     uint32_t sbio_err = 0U;
     mesa_j804_assess_info_t assess;
     int for_enrol = (B->CapturePurpose == MESA_BIO_PURPOSE_ENROLL) ? 1 : 0;
+    uint32_t enrol_index = B->EnrolCounter;
     int rc;
+
+    if (for_enrol)
+        B->EnrolCounter++;
 
     RtlZeroMemory(&res, sizeof(res));
     res.faction  = B->CaptureFaction;
     res.slot     = MESA_BIO_SLOT_NONE;
     res.sequence = ++B->ResultSequence;
+    B->DiagCapFrames++;
+    B->DiagCapFrameLen = FrameLen;
+    B->DiagCapStep = 200U;
 
     if (FrameLen == 0U || FrameLen > MESA_SENSOR_MAX_CAPTURE_LEN ||
         FrameLen > B->TransferBufSize) {
@@ -2239,10 +2320,40 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
     }
 
     rc = MesaJ804SensorReadReady(B, FrameLen, B->TransferBuf, B->TransferBufSize);
-    if (rc != MESA_BIO_OK) {
+    /* One touch gives one frame: pause the sensor while the enclave works on it (as macOS). */
+    (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_pause_capture);
+    /* The next capture must take a new touch, not the resting finger (Linux await_finger_lift). */
+    B->AwaitLift     = TRUE;
+    B->LiftDeadlineMs = MesaJ804NowMs() + MESA_J804_LIFT_WAIT_MS;
+    if (rc == MESA_BIO_OK && !mesa_j804_sensor_verify_frame_crc(B->TransferBuf, FrameLen)) {
+        B->DiagCapFail[1]++;
+        B->DiagCapStep = 215U;
         mesa_secure_zero(B->TransferBuf, FrameLen);
         res.verdict       = MESA_BIO_VERDICT_RETRY;
         res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
+        MesaJ804CompleteCapture(B, &res);
+        return;
+    }
+    if (rc != MESA_BIO_OK) {
+        B->DiagCapFail[0]++;
+        B->DiagCapStep = 210U; B->DiagCapRc = (uint32_t)rc;
+        mesa_secure_zero(B->TransferBuf, FrameLen);
+        res.verdict       = MESA_BIO_VERDICT_RETRY;
+        res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
+        MesaJ804CompleteCapture(B, &res);
+        return;
+    }
+
+    /*
+     * Nothing enrolled for this user (Windows Hello checks for a duplicate
+     * before it enrols): the enclave has no templates or match context to
+     * assess against, so answer a clean no-match without it, as Linux refuses
+     * a verify before templates are restored.
+     */
+    if (!for_enrol && !B->MatchOpen) {
+        mesa_secure_zero(B->TransferBuf, FrameLen);
+        B->DiagCapStep = 205U;
+        res.verdict = MESA_BIO_VERDICT_NO_MATCH;
         MesaJ804CompleteCapture(B, &res);
         return;
     }
@@ -2252,7 +2363,8 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
     if (rc == MESA_BIO_OK) {
         init_len = mesa_j804_sbio_build_image_init(
             init_body, sizeof(init_body),
-            for_enrol, 1, 1, ++B->CaptureCounter,
+            for_enrol, for_enrol ? (enrol_index == 0U) : 1, for_enrol ? 0 : 1,
+            for_enrol ? enrol_index : 0U,
             MESA_SBIO_USER_ID_DEFAULT, MesaJ804NowNs(),
             (!for_enrol && B->AcmOpen) ? B->AcmHandle : NULL);
         rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_IMAGE_INIT,
@@ -2262,20 +2374,29 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
         rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_RELAY_CAPTURE,
                                 B->TransferBuf, (size_t)FrameLen, NULL, 0U, NULL);
     }
+    B->DiagRelayErr = (B->DiagLastSbioOp << 16) | (B->DiagLastSbioErr & 0xFFFFU);
     mesa_secure_zero(B->TransferBuf, FrameLen);
 
     if (rc != MESA_BIO_OK) {
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_IMAGE_CLEANUP, NULL, 0U, NULL, 0U, NULL);
         res.verdict = MESA_BIO_VERDICT_ERROR;
+        B->DiagCapStep = 220U; B->DiagCapRc = (uint32_t)rc;
         MesaJ804CompleteCapture(B, &res);
         return;
     }
 
     /* IMAGE_ASSESSMENT (0x07) */
-    rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_ASSESSMENT, NULL, 0U,
-                            B->TransferBuf, B->TransferBufSize, &rx_len);
+    sbio_err = 0xFFFFFFFFU;
+    rc = MesaJ804SbioTransfer(B, MESA_SBIO_OP_ASSESSMENT, NULL, 0U, &sbio_err,
+                              B->TransferBuf, B->TransferBufSize, &rx_len);
+    B->DiagAssessErr = sbio_err;
+    B->DiagAssessLen = (uint32_t)rx_len;
+    if (rc == MESA_BIO_OK && (sbio_err & 0xFFFFU) != MESA_SBIO_STATUS_OK)
+        rc = MESA_BIO_EIO;
     if (rc != MESA_BIO_OK ||
         mesa_j804_sbio_parse_assessment(B->TransferBuf, rx_len, &assess) != MESA_BIO_OK) {
+        B->DiagCapStep = 230U; B->DiagCapRc = (uint32_t)rc;
+        B->DiagCapFail[3]++;
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_IMAGE_CLEANUP, NULL, 0U, NULL, 0U, NULL);
         res.verdict       = MESA_BIO_VERDICT_RETRY;
         res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
@@ -2285,6 +2406,11 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
 
     if ((for_enrol && !assess.usable_for_enrol) ||
         (!for_enrol && !assess.usable_for_match)) {
+        B->DiagCapStep = 240U; B->DiagCapRc = (uint32_t)rc;
+        B->DiagCapFail[4]++;
+        B->DiagAssessFeedback = assess.feedback;
+        B->DiagAssessProblem  = assess.problem;
+        B->DiagAssessDirt     = assess.dirt;
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_IMAGE_CLEANUP, NULL, 0U, NULL, 0U, NULL);
         res.verdict       = MESA_BIO_VERDICT_RETRY;
         res.reject_detail = assess.wbdi_reject_detail;
@@ -2299,15 +2425,27 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_MATCH_POLICY, NULL, 0U, NULL, 0U, NULL);
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_IMAGE_CLEANUP, NULL, 0U, NULL, 0U, NULL);
 
+        B->DiagCapStep = 250U; B->DiagCapRc = (uint32_t)rc;
         if (rc == MESA_BIO_OK && (sbio_err & 0xFFFFU) == MESA_SBIO_STATUS_OK &&
             mesa_j804_sbio_parse_enrol_result(B->TransferBuf, rx_len, &er) == MESA_BIO_OK) {
             B->EnrolLastProgress = er.progress_pct;
             res.verdict          = MESA_BIO_VERDICT_MATCH;
             res.slot             = B->CaptureSlot;
             res.captures_left    = er.complete ? 0U : MESA_BIO_CAPTURES_UNKNOWN;
-            if (er.complete)
+            if (er.complete) {
+                /* Enclave enrolment is closed; never claim success without host copies. */
+                B->EnrolSessionOpen = FALSE;
+                mesa_secure_zero(B->TransferBuf, rx_len);
+                rx_len = 0U;
+                if (!er.has_template || MesaJ804KsPersistEnrolment(B) != MESA_BIO_OK) {
+                    B->DiagCapFail[6]++;
+                    res.verdict       = MESA_BIO_VERDICT_ERROR;
+                    res.captures_left = MESA_BIO_CAPTURES_UNKNOWN;
+                }
                 (void)MesaJ804RefreshSlots(B);
+            }
         } else {
+            B->DiagCapFail[5]++;
             res.verdict       = MESA_BIO_VERDICT_RETRY;
             res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
         }
@@ -2394,6 +2532,48 @@ static VOID MesaJ804PublishDiag(PMESA_J804_BACKEND B, int SepRc, int SensorRc)
     WdfRegistryClose(key);
 }
 
+static VOID MesaJ804CapNote(PMESA_J804_BACKEND B, uint32_t Step, int Rc)
+{
+    WDFKEY key = NULL;
+    struct { PCWSTR n; uint32_t v; } vals[] = {
+        { L"DiagCapStep", Step }, { L"DiagCapRc", (uint32_t)Rc },
+        { L"DiagLastSbioOp", B->DiagLastSbioOp }, { L"DiagLastSbioErr", B->DiagLastSbioErr },
+        { L"DiagLastSbioRc", B->DiagLastSbioRc }, { L"DiagCapBegins", B->DiagCapBegins },
+        { L"DiagCapFrames", B->DiagCapFrames }, { L"DiagCapVerdict", B->DiagCapVerdict },
+        { L"DiagCapReject", B->DiagCapReject }, { L"DiagCapFrameLen", B->DiagCapFrameLen },
+        { L"DiagCapPolls", B->DiagCapPolls }, { L"DiagCapLastStatus", B->DiagCapLastStatus },
+        { L"DiagEnrolProgress", B->EnrolLastProgress },
+        { L"DiagFailRead", B->DiagCapFail[0] }, { L"DiagFailCrc", B->DiagCapFail[1] },
+        { L"DiagFailImage", B->DiagCapFail[2] }, { L"DiagFailAssess", B->DiagCapFail[3] },
+        { L"DiagFailUnusable", B->DiagCapFail[4] }, { L"DiagFailResult", B->DiagCapFail[5] },
+        { L"DiagAssessFeedback", B->DiagAssessFeedback }, { L"DiagAssessProblem", B->DiagAssessProblem },
+        { L"DiagAssessDirt", B->DiagAssessDirt },
+        { L"DiagAssessErr", B->DiagAssessErr }, { L"DiagAssessLen", B->DiagAssessLen },
+        { L"DiagRebringups", B->DiagRebringups }, { L"DiagRelayErr", B->DiagRelayErr },
+        { L"DiagLiftDropped", B->DiagLiftDropped }, { L"DiagLiftTimeouts", B->DiagLiftTimeouts },
+        { L"DiagOrphansPruned", B->DiagOrphansPruned },
+        { L"DiagMatchScrd", B->DiagMatchScrd }, { L"DiagMatchPolicy", B->DiagMatchPolicy },
+        { L"DiagPolicyLen", B->DiagPolicyLen }, { L"DiagPolicyW0", B->DiagPolicyW0 },
+        { L"DiagPolicyW1", B->DiagPolicyW1 }, { L"DiagPolicyW2", B->DiagPolicyW2 },
+        { L"DiagPolicyW3", B->DiagPolicyW3 }, { L"DiagProtUnlock", B->DiagProtUnlock },
+        { L"DiagMatchFails", B->DiagMatchFails },
+    };
+
+    B->DiagCapStep = Step;
+    B->DiagCapRc   = (uint32_t)Rc;
+    if (B->Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfDeviceGetDriver(B->Device), KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(vals); i++) {
+        UNICODE_STRING n;
+        RtlInitUnicodeString(&n, vals[i].n);
+        (void)WdfRegistryAssignULong(key, &n, vals[i].v);
+    }
+    WdfRegistryClose(key);
+}
+
 static int J804Init(void *Self, const mesa_bio_host_ops_t *Host, void *HostCtx)
 {
     PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Self;
@@ -2423,6 +2603,7 @@ static int J804Init(void *Self, const mesa_bio_host_ops_t *Host, void *HostCtx)
         return MESA_BIO_EIO;
     }
     B->TransferBufSize = MESA_J804_TRANSFER_BUF_SIZE;
+    (void)MesaJ804KsInit(B);
 
     rc = MesaJ804AttachSep(B);
     if (rc != MESA_BIO_OK) {
@@ -2430,6 +2611,8 @@ static int J804Init(void *Self, const mesa_bio_host_ops_t *Host, void *HostCtx)
         MesaJ804LogMsg(B, "j804: SEP attach incomplete; reporting sensor failure");
         return MESA_BIO_OK; /* Keep WBDI unit alive for diagnostics */
     }
+
+    MesaJ804KsBringup(B);
 
     sensor_rc = MesaJ804BringupSensor(B);
     if (sensor_rc == MESA_BIO_OK)
@@ -2453,6 +2636,8 @@ static VOID J804Release(void *Self)
         }
         MesaJ804CloseAcm(B);
     }
+
+    MesaJ804KsRelease(B);
 
     if (B->XartStore != NULL) {
         mesa_secure_zero(B->XartStore, sizeof(*B->XartStore));
@@ -2511,73 +2696,174 @@ static int J804BeginCapture(void *Self, mesa_bio_purpose_t Purpose,
     PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Self;
     int rc;
 
+    B->DiagCapBegins++;
+    MesaJ804CapNote(B, 100U + (uint32_t)Purpose, 0);
     if (!B->SensorReady || !B->SbioReady)
         return MESA_BIO_EIO;
     if (B->CaptureArmed)
         return MESA_BIO_EBUSY;
 
-    /* Open operation device list (0x7D) and optional SCRD ACM context. */
-    {
+    /*
+     * Linux brings the sensor online again (register, session, patch) before
+     * every enrolment and every new match prompt: an idle sensor loses its
+     * patch and session within a minute, and the enclave then cannot assess
+     * its frames.
+     */
+    if ((Purpose == MESA_BIO_PURPOSE_ENROLL && !B->EnrolSessionOpen) ||
+        (Purpose != MESA_BIO_PURPOSE_ENROLL &&
+         MesaJ804NowMs() - B->LastBringupMs > MESA_J804_REBRINGUP_MS)) {
+        B->DiagRebringups++;
+        rc = MesaJ804BringupSensor(B);
+        if (rc != MESA_BIO_OK) {
+            MesaJ804CapNote(B, 115U, rc);
+            return rc;
+        }
+        B->AwaitLift = FALSE;   /* power-cycled: no pending lift (Linux forget_finger_lift) */
+    }
+
+    /*
+     * Match (Linux run_verify): open the unlock evaluation first -- SCRD
+     * initialize, tracked context, externalize, DeviceOwnerAuthentication-
+     * WithBiometrics preflight that must ask for a biometric match -- then
+     * the enclave's match operation (OPERATION_DEVICE_LIST). Never fall back
+     * to an unauthenticated match scope. With nothing enrolled there is
+     * nothing to match: ProcessCapturedFrame answers a clean no-match.
+     */
+    B->MatchOpen = FALSE;
+    if (Purpose != MESA_BIO_PURPOSE_ENROLL) {
+        BOOLEAN any = FALSE;
+        uint8_t i;
+
+        MesaJ804CloseAcm(B);
+        (void)MesaJ804RefreshSlots(B);
+        for (i = 0U; i < MESA_BIO_MAX_SLOTS; i++)
+            any = any || B->SlotMap[i].Valid;
+        if (any && B->IndexHasRecords) {
+            uint8_t cmd[MESA_SCRD_MAX_CMD_LEN];
+            uint8_t reply[128];
+            size_t clen, rlen = 0U;
+            int32_t sstatus = -1;
+            mesa_j804_scrd_policy_answer_t pa;
+            size_t rx_len = 0U;
+            uint32_t dev_cnt = 0U;
+
+            if (!B->ScrdReady) {
+                MesaJ804CapNote(B, 111U, MESA_BIO_EIO);
+                return MESA_BIO_EIO;
+            }
+            clen = mesa_j804_scrd_build_init(cmd);
+            rc = MesaJ804ScrdCall(B, cmd, clen, NULL, 0U, NULL, &sstatus);
+            if (rc == MESA_BIO_OK) {
+                clen = mesa_j804_scrd_build_create_tracked(cmd, MESA_SBIO_USER_ID_DEFAULT);
+                rc = MesaJ804ScrdCall(B, cmd, clen, reply, sizeof(reply), &rlen, &sstatus);
+                if (rc == MESA_BIO_OK &&
+                    mesa_j804_scrd_parse_tracked_create(reply, rlen, B->AcmHandle) != MESA_BIO_OK)
+                    rc = MESA_BIO_EIO;
+            }
+            if (rc == MESA_BIO_OK) {
+                B->AcmOpen = TRUE;
+                clen = mesa_j804_scrd_build_externalize(cmd, B->AcmHandle);
+                rc = MesaJ804ScrdCall(B, cmd, clen, NULL, 0U, NULL, &sstatus);
+            }
+            if (rc == MESA_BIO_OK) {
+                /* The answer carries the requirement's whole ACL: read it into the
+                 * large transfer buffer, or a truncated copy fails the length check. */
+                uint8_t *ans = B->TransferBuf;
+                rlen = 0U;
+                clen = mesa_j804_scrd_build_verify_unlock(cmd, B->AcmHandle,
+                                                          MESA_SBIO_USER_ID_DEFAULT, 1);
+                rc = MesaJ804ScrdCall(B, cmd, clen, ans, MESA_J804_ARENA_SCRD_OUT_SIZE, &rlen, &sstatus);
+                RtlZeroMemory(&pa, sizeof(pa));
+                /* Policy words only (result, requirement type/state/flags): no handles. */
+                B->DiagPolicyLen = (uint32_t)rlen;
+                B->DiagPolicyW0  = (rlen >= 4U)  ? mesa_le32_read(ans) : 0xFFFFFFFFU;
+                B->DiagPolicyW1  = (rlen >= 8U)  ? mesa_le32_read(ans + 4U) : 0xFFFFFFFFU;
+                B->DiagPolicyW2  = (rlen >= 12U) ? mesa_le32_read(ans + 8U) : 0xFFFFFFFFU;
+                B->DiagPolicyW3  = (rlen >= 16U) ? mesa_le32_read(ans + 12U) : 0xFFFFFFFFU;
+                if (rc == MESA_BIO_OK &&
+                    (mesa_j804_scrd_parse_policy_answer(ans, rlen, &pa) != MESA_BIO_OK ||
+                     pa.satisfied || !pa.has_requirement ||
+                     pa.req_type != MESA_SCRD_REQ_BIOMETRY_MATCHED || pa.req_state != 1U ||
+                     (pa.req_flags & ~1U) != 0U)) {
+                    B->DiagMatchPolicy = (pa.satisfied ? 0x1000U : 0U) | (pa.req_type << 8) | pa.req_state;
+                    rc = MESA_BIO_EIO;
+                }
+            }
+            mesa_secure_zero(reply, sizeof(reply));
+            mesa_secure_zero(B->TransferBuf, MESA_J804_ARENA_SCRD_OUT_SIZE);
+            if (rc != MESA_BIO_OK) {
+                uint8_t uid[4];
+                uint8_t pc[64];
+                size_t pcl = 0U;
+
+                B->DiagMatchScrd = (uint32_t)sstatus;
+                MesaJ804CloseAcm(B);
+                /* Is Touch ID unlock enabled for this user? (set word 0x00, effective 0x10) */
+                mesa_le32_write(uid, (uint32_t)MESA_SBIO_USER_ID_DEFAULT);
+                if (MesaJ804SbioCallOk(B, MESA_SBIO_OP_PROTECTED_CONFIG, uid, sizeof(uid),
+                                       pc, sizeof(pc), &pcl) == MESA_BIO_OK && pcl >= 0x14U)
+                    B->DiagProtUnlock = (mesa_le32_read(pc) & 0xFFFFU) |
+                                        (mesa_le32_read(pc + 0x10U) << 16);
+                else
+                    B->DiagProtUnlock = 0xEEEE0000U | (uint32_t)pcl;
+                B->DiagMatchFails++;
+                MesaJ804CapNote(B, 112U, rc);
+                /* No flicker: wait for a touch and answer "not recognised" (MatchOpen stays FALSE). */
+            } else {
+
+            rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_OP_DEV_LIST, NULL, 0U,
+                                    B->TransferBuf, B->TransferBufSize, &rx_len);
+            if (rc != MESA_BIO_OK ||
+                mesa_j804_sbio_parse_op_device_count(B->TransferBuf, rx_len, &dev_cnt) != MESA_BIO_OK ||
+                dev_cnt == 0U) {
+                MesaJ804CloseAcm(B);
+                MesaJ804CapNote(B, 110U, rc != MESA_BIO_OK ? rc : MESA_BIO_EIO);
+                return MESA_BIO_EIO;
+            }
+            B->MatchOpen = TRUE;
+            }
+        }
+    }
+
+    if (Purpose == MESA_BIO_PURPOSE_ENROLL && !B->EnrolSessionOpen) {
         size_t rx_len = 0U;
         uint32_t dev_cnt = 0U;
+
+        rc = MesaJ804KsBeginEnrol(B);
+        if (rc != MESA_BIO_OK) {
+            MesaJ804CapNote(B, 120U, rc);
+            return rc;
+        }
+        B->EnrolSessionOpen = TRUE;
+        B->EnrolCounter     = 0U;
+        (void)MesaJ804RefreshSlots(B);
+        RtlCopyMemory(B->EnrolBaseline, B->SlotMap, sizeof(B->EnrolBaseline));
+        /* macOS opens the operation right after BEGIN_ENROL, before the first capture. */
         rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_OP_DEV_LIST, NULL, 0U,
                                 B->TransferBuf, B->TransferBufSize, &rx_len);
         if (rc != MESA_BIO_OK ||
             mesa_j804_sbio_parse_op_device_count(B->TransferBuf, rx_len, &dev_cnt) != MESA_BIO_OK ||
             dev_cnt == 0U) {
+            (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_CANCEL, NULL, 0U, NULL, 0U, NULL);
+            B->EnrolSessionOpen = FALSE;
+            MesaJ804CapNote(B, 121U, rc != MESA_BIO_OK ? rc : MESA_BIO_EIO);
             return MESA_BIO_EIO;
         }
     }
 
-    if (Purpose != MESA_BIO_PURPOSE_ENROLL && B->ScrdReady) {
-        uint8_t cmd[MESA_SCRD_MAX_CMD_LEN];
-        uint8_t reply[64];
-        size_t rlen = 0U;
-        size_t clen = mesa_j804_scrd_build_create_tracked(cmd, MESA_SBIO_USER_ID_DEFAULT);
-
-        MesaJ804CloseAcm(B);
-        if (MesaJ804ScrdCall(B, cmd, clen, reply, sizeof(reply), &rlen, NULL) == MESA_BIO_OK &&
-            mesa_j804_scrd_parse_tracked_create(reply, rlen, B->AcmHandle) == MESA_BIO_OK) {
-            B->AcmOpen = TRUE;
-            clen = mesa_j804_scrd_build_verify_unlock(cmd, B->AcmHandle,
-                                                      MESA_SBIO_USER_ID_DEFAULT, 1);
-            (void)MesaJ804ScrdCall(B, cmd, clen, reply, sizeof(reply), &rlen, NULL);
-        }
-        mesa_secure_zero(reply, sizeof(reply));
-    }
-
-    if (Purpose == MESA_BIO_PURPOSE_ENROLL && !B->EnrolSessionOpen) {
-        uint8_t token[16];
-        uint8_t body[MESA_SBIO_BEGIN_ENROL_LEN];
-        size_t blen;
-
-        RtlZeroMemory(token, sizeof(token));
-        if (B->ScrdReady) {
-            uint8_t cmd[MESA_SCRD_MAX_CMD_LEN];
-            uint8_t reply[64];
-            size_t rlen = 0U;
-            size_t clen = mesa_j804_scrd_build_create_tracked(cmd, MESA_SBIO_USER_ID_DEFAULT);
-            if (MesaJ804ScrdCall(B, cmd, clen, reply, sizeof(reply), &rlen, NULL) == MESA_BIO_OK &&
-                mesa_j804_scrd_parse_tracked_create(reply, rlen, token) == MESA_BIO_OK) {
-                clen = mesa_j804_scrd_build_verify_enrollment(cmd, token);
-                (void)MesaJ804ScrdCall(B, cmd, clen, reply, sizeof(reply), &rlen, NULL);
-            }
-            mesa_secure_zero(reply, sizeof(reply));
-        }
-
-        blen = mesa_j804_sbio_build_begin_enrol(body, sizeof(body),
-                                                MESA_SBIO_USER_ID_DEFAULT, 0U, token);
-        mesa_secure_zero(token, sizeof(token));
-        rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_BEGIN_ENROL, body, blen, NULL, 0U, NULL);
-        mesa_secure_zero(body, sizeof(body));
-        if (rc != MESA_BIO_OK)
+    if (B->AwaitLift) {
+        /* Armed once the last touch's finger is off the sensor (J804Tick). */
+        B->StartPending = TRUE;
+        MesaJ804CapNote(B, 135U, 0);
+    } else {
+        B->StartPending = FALSE;
+        rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);
+        if (rc != MESA_BIO_OK) {
+            MesaJ804CapNote(B, 130U, rc);
             return rc;
-        B->EnrolSessionOpen = TRUE;
+        }
+        MesaJ804CapNote(B, 140U, 0);
     }
-
-    rc = MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture);
-    if (rc != MESA_BIO_OK)
-        return rc;
 
     B->CaptureArmed      = TRUE;
     B->CapturePurpose    = Purpose;
@@ -2644,10 +2930,30 @@ static int J804CommitSlot(void *Self, uint8_t Faction, uint8_t Slot)
     UNREFERENCED_PARAMETER(Slot);
 
     B->EnrolSessionOpen = FALSE;
-    if (!B->SbioReady)
+    if (!B->SbioReady || Slot >= MESA_BIO_MAX_SLOTS)
         return MESA_BIO_EIO;
 
+    /* The new enclave identity is the one not listed before BEGIN_ENROL: give it Slot. */
     (void)MesaJ804RefreshSlots(B);
+    {
+        uint8_t i, j;
+        for (i = 0U; i < MESA_BIO_MAX_SLOTS; i++) {
+            BOOLEAN old = FALSE;
+            if (!B->SlotMap[i].Valid)
+                continue;
+            for (j = 0U; j < MESA_BIO_MAX_SLOTS && !old; j++)
+                old = B->EnrolBaseline[j].Valid &&
+                      RtlCompareMemory(B->EnrolBaseline[j].Uuid, B->SlotMap[i].Uuid, 16U) == 16U;
+            if (!old) {
+                if (i != Slot) {
+                    MESA_J804_SLOT_MAP t = B->SlotMap[Slot];
+                    B->SlotMap[Slot] = B->SlotMap[i];
+                    B->SlotMap[i] = t;
+                }
+                break;
+            }
+        }
+    }
     return MESA_BIO_OK;
 }
 
@@ -2664,8 +2970,14 @@ static int J804DeleteSlot(void *Self, uint8_t Faction, uint8_t Slot)
         return MESA_BIO_EINVAL;
     if (!B->SbioReady)
         return MESA_BIO_EIO;
-    if (!B->SlotMap[Slot].Valid)
+    if (!B->SlotMap[Slot].Valid) {
+        /* ENROLL_DISCARD of a half-built template: end the enclave enrolment. */
+        if (B->EnrolSessionOpen) {
+            (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_CANCEL, NULL, 0U, NULL, 0U, NULL);
+            B->EnrolSessionOpen = FALSE;
+        }
         return MESA_BIO_OK;
+    }
 
     id.user_id = MESA_SBIO_USER_ID_DEFAULT;
     RtlCopyMemory(id.uuid, B->SlotMap[Slot].Uuid, 16U);
@@ -2673,8 +2985,10 @@ static int J804DeleteSlot(void *Self, uint8_t Faction, uint8_t Slot)
     rc = MesaJ804SbioCallOk(B, MESA_SBIO_OP_DELETE_IDENTITY, wire, sizeof(wire),
                             NULL, 0U, NULL);
     mesa_secure_zero(wire, sizeof(wire));
-    if (rc == MESA_BIO_OK)
+    if (rc == MESA_BIO_OK) {
         RtlZeroMemory(&B->SlotMap[Slot], sizeof(B->SlotMap[Slot]));
+        (void)MesaJ804KsPersistDeletion(B);
+    }
     return rc;
 }
 
@@ -2735,11 +3049,51 @@ static VOID J804Tick(void *Self)
             timeout_res.slot          = MESA_BIO_SLOT_NONE;
             timeout_res.reject_detail = MESA_BIO_REJECT_POOR_QUALITY;
             timeout_res.sequence      = ++B->ResultSequence;
+            B->DiagCapStep = 150U;
             MesaJ804CompleteCapture(B, &timeout_res);
-        } else {
-            BOOLEAN drdy = MesaJ804ReadDrdy(B);
+        } else if (B->StartPending) {
+            /*
+             * Linux await_finger_lift: drop frames taken before the pause took
+             * effect, wait until the sensor stopped imaging and its finger
+             * detector is clear (or give up and idle it), then arm the capture.
+             */
+            BOOLEAN lifted = FALSE;
             if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK) {
                 uint32_t avail = 0U;
+                B->DiagCapLastStatus = (uint32_t)st.state << 24;
+                if (mesa_j804_sensor_status_get_available(&st, &avail) && avail > 0U &&
+                    avail <= B->TransferBufSize) {
+                    if (MesaJ804SensorReadReady(B, avail, B->TransferBuf, B->TransferBufSize) == MESA_BIO_OK)
+                        B->DiagLiftDropped++;
+                    mesa_secure_zero(B->TransferBuf, avail);
+                } else {
+                    lifted = (st.state == MESA_SENSOR_STATE_NEEDS_PATCH) ||
+                             ((st.state == MESA_SENSOR_STATE_IDLE ||
+                               st.state == MESA_SENSOR_STATE_ARMED) &&
+                              !mesa_j804_sensor_status_finger_present(&st));
+                }
+            }
+            if (!lifted && MesaJ804NowMs() >= B->LiftDeadlineMs) {
+                B->DiagLiftTimeouts++;
+                (void)MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_idle);
+                lifted = TRUE;
+            }
+            if (lifted) {
+                B->AwaitLift    = FALSE;
+                B->StartPending = FALSE;
+                if (MesaJ804SensorCmd7(B, mesa_j804_sensor_cmd_start_capture) == MESA_BIO_OK) {
+                    B->CaptureDeadlineMs = MesaJ804NowMs() + MESA_J804_CAPTURE_TIMEOUT_MS;
+                    MesaJ804CapNote(B, 140U, 0);
+                } else {
+                    MesaJ804CapNote(B, 130U, MESA_BIO_EIO);
+                }
+            }
+        } else {
+            BOOLEAN drdy = MesaJ804ReadDrdy(B);
+            B->DiagCapPolls++;
+            if (MesaJ804SensorGetStatus(B, &st) == MESA_BIO_OK) {
+                uint32_t avail = 0U;
+                B->DiagCapLastStatus = ((uint32_t)st.state << 24) | (drdy ? 0x800000U : 0U);
                 if (mesa_j804_sensor_status_get_available(&st, &avail) && avail > 0U) {
                     MesaJ804ProcessCapturedFrame(B, avail);
                 } else if (drdy && st.state == MESA_SENSOR_STATE_NEEDS_PATCH) {
@@ -2906,4 +3260,34 @@ mesa_bio_j804_construct(
 {
     Backend->base.ops = &g_J804Ops;
     return &Backend->base;
+}
+
+/*
+ * Before a new enrolment: delete enclave identities in Windows' own context
+ * that no Windows index record maps to. Nothing can match or remove them, and
+ * they would take an enclave slot and confuse slot numbering.
+ */
+VOID
+MesaJ804PruneOrphans(
+    _Inout_ PMESA_J804_BACKEND B,
+    _In_    const mesa_bio_index_t *Index
+    )
+{
+    uint8_t s2;
+    size_t r;
+
+    if (B == NULL || Index == NULL || !B->SbioReady || !B->KsDesignated)
+        return;
+    (void)MesaJ804RefreshSlots(B);
+    for (s2 = 0U; s2 < MESA_BIO_MAX_SLOTS; s2++) {
+        BOOLEAN used = FALSE;
+        if (!B->SlotMap[s2].Valid)
+            continue;
+        for (r = 0U; r < MESA_BIO_MAX_RECORDS && !used; r++)
+            used = Index->records[r].in_use && Index->records[r].slot == s2;
+        if (!used) {
+            B->DiagOrphansPruned++;
+            (void)J804DeleteSlot(B, 0U, s2);
+        }
+    }
 }

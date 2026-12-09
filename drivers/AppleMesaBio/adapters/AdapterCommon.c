@@ -8,6 +8,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Bring-up trace: one line per adapter call, to C:\ProgramData\AuroraMesaBio.log (no biometric data). */
+void
+MesaTrace(const char *What, HRESULT Hr)
+{
+    char line[160];
+    SYSTEMTIME t;
+    DWORD n = 0;
+    HANDLE h = CreateFileA("C:\\ProgramData\\AuroraMesaBio.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    GetLocalTime(&t);
+    int len = wsprintfA(line, "%02u:%02u:%02u.%03u %s 0x%08lx\r\n", t.wHour, t.wMinute, t.wSecond,
+                        t.wMilliseconds, What, (unsigned long)Hr);
+    WriteFile(h, line, (DWORD)len, &n, NULL);
+    CloseHandle(h);
+}
+
 HRESULT
 MesaBioControl(
     HANDLE      Device,
@@ -49,6 +67,11 @@ MesaBioControl(
                          &returned, NULL);
     if (!ok)
         hr = HRESULT_FROM_WIN32(GetLastError());
+    {
+        char what[48];
+        wsprintfA(what, "  ioctl ctrl 0x%lx", (unsigned long)ControlCode);
+        MesaTrace(what, hr);
+    }
 
     if (BytesReturned != NULL)
         *BytesReturned = returned;

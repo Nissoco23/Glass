@@ -449,6 +449,11 @@ AppleMesaBioCaptureData(
     ctx->CaptureArmed   = TRUE;
     ctx->CapturePurpose = (ULONG)purpose;
 
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    /* An enclave finger no Windows account maps to cannot identify anyone. */
+    if (ctx->Backend == &ctx->J804.base)
+        ctx->J804.IndexHasRecords = (mesa_bio_index_count(&ctx->Index) != 0U) ? TRUE : FALSE;
+#endif
     rc = ctx->Backend->ops->begin_capture(ctx->Backend, purpose, faction, slot);
     if (rc != MESA_BIO_OK) {
         WDFREQUEST pended;
@@ -943,6 +948,7 @@ AppleMesaBioControlUnit(
     ULONG                controlCode;
     PVOID    in = &input, out = NULL;
     size_t   inLen = 0, outLen = 0, written = 0;
+    BOOLEAN  indexChanged = FALSE;
     NTSTATUS status;
 
     status = WdfRequestRetrieveInputBuffer(Request, sizeof(*hdr),
@@ -978,6 +984,10 @@ AppleMesaBioControlUnit(
         status = AppleMesaBioCtrlGetInfo(ctx, out, outLen, &written);
         break;
     case MESA_BIO_CTRL_ENROLL_BEGIN:
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+        if (ctx->Backend == &ctx->J804.base)
+            MesaJ804PruneOrphans(&ctx->J804, &ctx->Index);
+#endif
         status = AppleMesaBioCtrlEnrollBegin(ctx, in, inLen, out, outLen, &written);
         break;
     case MESA_BIO_CTRL_ENROLL_STATUS:
@@ -985,6 +995,7 @@ AppleMesaBioControlUnit(
         break;
     case MESA_BIO_CTRL_ENROLL_COMMIT:
         status = AppleMesaBioCtrlEnrollCommit(ctx, in, inLen);
+        indexChanged = NT_SUCCESS(status);
         break;
     case MESA_BIO_CTRL_ENROLL_DISCARD:
         /* Abandoning a half-built template must free the slot the SEP was
@@ -1001,12 +1012,15 @@ AppleMesaBioControlUnit(
         break;
     case MESA_BIO_CTRL_INDEX_REMOVE:
         status = AppleMesaBioCtrlIndexRemove(ctx, in, inLen);
+        indexChanged = NT_SUCCESS(status);
         break;
     case MESA_BIO_CTRL_INDEX_CLEAR:
         status = AppleMesaBioCtrlIndexClear(ctx);
+        indexChanged = TRUE;
         break;
     case MESA_BIO_CTRL_INDEX_REMOVE_SID:
         status = AppleMesaBioCtrlIndexRemoveSid(ctx, in, inLen);
+        indexChanged = TRUE;
         break;
     case MESA_BIO_CTRL_SET_PRESENCE:
         if (inLen < sizeof(mesa_bio_flag_req_t))
@@ -1036,6 +1050,14 @@ AppleMesaBioControlUnit(
         status = STATUS_NOT_SUPPORTED;
         break;
     }
+
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    /* The {SID, finger} -> enclave identity map must survive a restart. */
+    if (indexChanged && ctx->Backend == &ctx->J804.base)
+        (void)MesaJ804KsSaveIndex(&ctx->J804, &ctx->Index);
+#else
+    UNREFERENCED_PARAMETER(indexChanged);
+#endif
 
     if (NT_SUCCESS(status))
         WdfRequestSetInformation(Request, written);
@@ -1194,6 +1216,13 @@ AppleMesaBioEvtPrepareHardware(
 #endif
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+
+#if defined(MESA_BIO_ENABLE_J804) && MESA_BIO_ENABLE_J804
+    if (ctx->Backend == &ctx->J804.base) {
+        mesa_bio_index_init(&ctx->Index);
+        (void)MesaJ804KsLoadIndex(&ctx->J804, &ctx->Index);
+    }
+#endif
 
     MESA_LOG(DPFLTR_INFO_LEVEL, "backend '%s' attached\n", ctx->Backend->ops->name);
     return STATUS_SUCCESS;

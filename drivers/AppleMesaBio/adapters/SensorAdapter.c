@@ -24,7 +24,7 @@
 /* ------------------------------------------------------------------ */
 
 static HRESULT WINAPI
-SensorAdapterAttach(
+SensorAdapterAttach_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -86,7 +86,17 @@ SensorAdapterAttach(
 }
 
 static HRESULT WINAPI
-SensorAdapterDetach(
+SensorAdapterAttach(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = SensorAdapterAttach_impl(Pipeline);
+    MesaTrace("SensorAdapterAttach", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterDetach_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -112,7 +122,17 @@ SensorAdapterDetach(
 }
 
 static HRESULT WINAPI
-SensorAdapterClearContext(
+SensorAdapterDetach(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = SensorAdapterDetach_impl(Pipeline);
+    MesaTrace("SensorAdapterDetach", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterClearContext_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -130,7 +150,17 @@ SensorAdapterClearContext(
 }
 
 static HRESULT WINAPI
-SensorAdapterQueryStatus(
+SensorAdapterClearContext(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = SensorAdapterClearContext_impl(Pipeline);
+    MesaTrace("SensorAdapterClearContext", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterQueryStatus_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _Out_   PWINBIO_SENSOR_STATUS Status
     )
@@ -151,7 +181,18 @@ SensorAdapterQueryStatus(
 }
 
 static HRESULT WINAPI
-SensorAdapterReset(
+SensorAdapterQueryStatus(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _Out_   PWINBIO_SENSOR_STATUS Status
+    )
+{
+    HRESULT hr = SensorAdapterQueryStatus_impl(Pipeline, Status);
+    MesaTrace("SensorAdapterQueryStatus", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterReset_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -166,7 +207,17 @@ SensorAdapterReset(
 }
 
 static HRESULT WINAPI
-SensorAdapterSetMode(
+SensorAdapterReset(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = SensorAdapterReset_impl(Pipeline);
+    MesaTrace("SensorAdapterReset", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterSetMode_impl(
     _Inout_ PWINBIO_PIPELINE   Pipeline,
     _In_    WINBIO_SENSOR_MODE Mode
     )
@@ -197,7 +248,18 @@ SensorAdapterSetMode(
 }
 
 static HRESULT WINAPI
-SensorAdapterSetIndicatorStatus(
+SensorAdapterSetMode(
+    _Inout_ PWINBIO_PIPELINE   Pipeline,
+    _In_    WINBIO_SENSOR_MODE Mode
+    )
+{
+    HRESULT hr = SensorAdapterSetMode_impl(Pipeline, Mode);
+    MesaTrace("SensorAdapterSetMode", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterSetIndicatorStatus_impl(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _In_    WINBIO_INDICATOR_STATUS  IndicatorStatus
     )
@@ -214,7 +276,18 @@ SensorAdapterSetIndicatorStatus(
 }
 
 static HRESULT WINAPI
-SensorAdapterGetIndicatorStatus(
+SensorAdapterSetIndicatorStatus(
+    _Inout_ PWINBIO_PIPELINE         Pipeline,
+    _In_    WINBIO_INDICATOR_STATUS  IndicatorStatus
+    )
+{
+    HRESULT hr = SensorAdapterSetIndicatorStatus_impl(Pipeline, IndicatorStatus);
+    MesaTrace("SensorAdapterSetIndicatorStatus", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterGetIndicatorStatus_impl(
     _Inout_ PWINBIO_PIPELINE         Pipeline,
     _Out_   PWINBIO_INDICATOR_STATUS IndicatorStatus
     )
@@ -230,12 +303,23 @@ SensorAdapterGetIndicatorStatus(
     return S_OK;
 }
 
+static HRESULT WINAPI
+SensorAdapterGetIndicatorStatus(
+    _Inout_ PWINBIO_PIPELINE         Pipeline,
+    _Out_   PWINBIO_INDICATOR_STATUS IndicatorStatus
+    )
+{
+    HRESULT hr = SensorAdapterGetIndicatorStatus_impl(Pipeline, IndicatorStatus);
+    MesaTrace("SensorAdapterGetIndicatorStatus", hr);
+    return hr;
+}
+
 /* ------------------------------------------------------------------ */
 /* capture                                                             */
 /* ------------------------------------------------------------------ */
 
 static HRESULT WINAPI
-SensorAdapterStartCapture(
+SensorAdapterStartCapture_impl(
     _Inout_ PWINBIO_PIPELINE   Pipeline,
     _In_    WINBIO_BIR_PURPOSE Purpose,
     _Out_   LPOVERLAPPED      *Overlapped
@@ -279,7 +363,19 @@ SensorAdapterStartCapture(
 }
 
 static HRESULT WINAPI
-SensorAdapterFinishCapture(
+SensorAdapterStartCapture(
+    _Inout_ PWINBIO_PIPELINE   Pipeline,
+    _In_    WINBIO_BIR_PURPOSE Purpose,
+    _Out_   LPOVERLAPPED      *Overlapped
+    )
+{
+    HRESULT hr = SensorAdapterStartCapture_impl(Pipeline, Purpose, Overlapped);
+    MesaTrace("SensorAdapterStartCapture", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterFinishCapture_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _Out_   PWINBIO_REJECT_DETAIL RejectDetail
     )
@@ -336,7 +432,18 @@ SensorAdapterFinishCapture(
 }
 
 static HRESULT WINAPI
-SensorAdapterCancel(
+SensorAdapterFinishCapture(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _Out_   PWINBIO_REJECT_DETAIL RejectDetail
+    )
+{
+    HRESULT hr = SensorAdapterFinishCapture_impl(Pipeline, RejectDetail);
+    MesaTrace("SensorAdapterFinishCapture", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterCancel_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline
     )
 {
@@ -355,7 +462,17 @@ SensorAdapterCancel(
 }
 
 static HRESULT WINAPI
-SensorAdapterExportSensorData(
+SensorAdapterCancel(
+    _Inout_ PWINBIO_PIPELINE Pipeline
+    )
+{
+    HRESULT hr = SensorAdapterCancel_impl(Pipeline);
+    MesaTrace("SensorAdapterCancel", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterExportSensorData_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PWINBIO_BIR     *SampleBuffer,
     _Out_   PSIZE_T          SampleSize
@@ -368,12 +485,24 @@ SensorAdapterExportSensorData(
     return WINBIO_E_UNSUPPORTED_DATA_FORMAT;
 }
 
+static HRESULT WINAPI
+SensorAdapterExportSensorData(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PWINBIO_BIR     *SampleBuffer,
+    _Out_   PSIZE_T          SampleSize
+    )
+{
+    HRESULT hr = SensorAdapterExportSensorData_impl(Pipeline, SampleBuffer, SampleSize);
+    MesaTrace("SensorAdapterExportSensorData", hr);
+    return hr;
+}
+
 /*
  * Hand the verdict to the engine adapter. In basic mode this would ship pixels;
  * here it ships 24 bytes saying what the enclave decided.
  */
 static HRESULT WINAPI
-SensorAdapterPushDataToEngine(
+SensorAdapterPushDataToEngine_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _In_    WINBIO_BIR_PURPOSE    Purpose,
     _In_    WINBIO_BIR_DATA_FLAGS Flags,
@@ -403,7 +532,20 @@ SensorAdapterPushDataToEngine(
 }
 
 static HRESULT WINAPI
-SensorAdapterControlUnit(
+SensorAdapterPushDataToEngine(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _In_    WINBIO_BIR_PURPOSE    Purpose,
+    _In_    WINBIO_BIR_DATA_FLAGS Flags,
+    _Out_   PWINBIO_REJECT_DETAIL RejectDetail
+    )
+{
+    HRESULT hr = SensorAdapterPushDataToEngine_impl(Pipeline, Purpose, Flags, RejectDetail);
+    MesaTrace("SensorAdapterPushDataToEngine", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterControlUnit_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            ControlCode,
     _In_    PUCHAR           SendBuffer,
@@ -429,7 +571,24 @@ SensorAdapterControlUnit(
 }
 
 static HRESULT WINAPI
-SensorAdapterControlUnitPrivileged(
+SensorAdapterControlUnit(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            ControlCode,
+    _In_    PUCHAR           SendBuffer,
+    _In_    SIZE_T           SendBufferSize,
+    _In_    PUCHAR           ReceiveBuffer,
+    _In_    SIZE_T           ReceiveBufferSize,
+    _Out_   PSIZE_T          ReceiveDataSize,
+    _Out_   PULONG           OperationStatus
+    )
+{
+    HRESULT hr = SensorAdapterControlUnit_impl(Pipeline, ControlCode, SendBuffer, SendBufferSize, ReceiveBuffer, ReceiveBufferSize, ReceiveDataSize, OperationStatus);
+    MesaTrace("SensorAdapterControlUnit", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterControlUnitPrivileged_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            ControlCode,
     _In_    PUCHAR           SendBuffer,
@@ -454,6 +613,23 @@ SensorAdapterControlUnitPrivileged(
     return hr;
 }
 
+static HRESULT WINAPI
+SensorAdapterControlUnitPrivileged(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            ControlCode,
+    _In_    PUCHAR           SendBuffer,
+    _In_    SIZE_T           SendBufferSize,
+    _In_    PUCHAR           ReceiveBuffer,
+    _In_    SIZE_T           ReceiveBufferSize,
+    _Out_   PSIZE_T          ReceiveDataSize,
+    _Out_   PULONG           OperationStatus
+    )
+{
+    HRESULT hr = SensorAdapterControlUnitPrivileged_impl(Pipeline, ControlCode, SendBuffer, SendBufferSize, ReceiveBuffer, ReceiveBufferSize, ReceiveDataSize, OperationStatus);
+    MesaTrace("SensorAdapterControlUnitPrivileged", hr);
+    return hr;
+}
+
 /* ------------------------------------------------------------------ */
 /* wake on touch (V6)                                                  */
 /* ------------------------------------------------------------------ */
@@ -467,7 +643,7 @@ SensorAdapterControlUnitPrivileged(
  * so WbioSrvc uses it to decide when to *start* asking, not what to conclude.
  */
 static HRESULT WINAPI
-SensorAdapterStartNotifyWake(
+SensorAdapterStartNotifyWake_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   OVERLAPPED     **Overlapped
     )
@@ -502,7 +678,18 @@ SensorAdapterStartNotifyWake(
 }
 
 static HRESULT WINAPI
-SensorAdapterFinishNotifyWake(
+SensorAdapterStartNotifyWake(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   OVERLAPPED     **Overlapped
+    )
+{
+    HRESULT hr = SensorAdapterStartNotifyWake_impl(Pipeline, Overlapped);
+    MesaTrace("SensorAdapterStartNotifyWake", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterFinishNotifyWake_impl(
     _Inout_ PWINBIO_PIPELINE   Pipeline,
     _Out_   WINBIO_WAKE_REASON *Reason
     )
@@ -535,12 +722,23 @@ SensorAdapterFinishNotifyWake(
     return S_OK;
 }
 
+static HRESULT WINAPI
+SensorAdapterFinishNotifyWake(
+    _Inout_ PWINBIO_PIPELINE   Pipeline,
+    _Out_   WINBIO_WAKE_REASON *Reason
+    )
+{
+    HRESULT hr = SensorAdapterFinishNotifyWake_impl(Pipeline, Reason);
+    MesaTrace("SensorAdapterFinishNotifyWake", hr);
+    return hr;
+}
+
 /* ------------------------------------------------------------------ */
 /* lifecycle and power (V2/V3)                                         */
 /* ------------------------------------------------------------------ */
 
 static HRESULT WINAPI
-SensorAdapterNotifyPowerChange(
+SensorAdapterNotifyPowerChange_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    ULONG            PowerEventType
     )
@@ -559,6 +757,17 @@ SensorAdapterNotifyPowerChange(
     ctx->CaptureInFlight = FALSE;
     ctx->WakeInFlight    = FALSE;
     return S_OK;
+}
+
+static HRESULT WINAPI
+SensorAdapterNotifyPowerChange(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    ULONG            PowerEventType
+    )
+{
+    HRESULT hr = SensorAdapterNotifyPowerChange_impl(Pipeline, PowerEventType);
+    MesaTrace("SensorAdapterNotifyPowerChange", hr);
+    return hr;
 }
 
 static HRESULT WINAPI
@@ -588,7 +797,7 @@ SensorAdapterDeactivate(_Inout_ PWINBIO_PIPELINE Pipeline)
 }
 
 static HRESULT WINAPI
-SensorAdapterQueryExtendedInfo(
+SensorAdapterQueryExtendedInfo_impl(
     _Inout_ PWINBIO_PIPELINE             Pipeline,
     _Out_   PWINBIO_EXTENDED_SENSOR_INFO SensorInfo,
     _In_    SIZE_T                       SensorInfoSize
@@ -618,6 +827,18 @@ SensorAdapterQueryExtendedInfo(
     return S_OK;
 }
 
+static HRESULT WINAPI
+SensorAdapterQueryExtendedInfo(
+    _Inout_ PWINBIO_PIPELINE             Pipeline,
+    _Out_   PWINBIO_EXTENDED_SENSOR_INFO SensorInfo,
+    _In_    SIZE_T                       SensorInfoSize
+    )
+{
+    HRESULT hr = SensorAdapterQueryExtendedInfo_impl(Pipeline, SensorInfo, SensorInfoSize);
+    MesaTrace("SensorAdapterQueryExtendedInfo", hr);
+    return hr;
+}
+
 /* ------------------------------------------------------------------ */
 /* calibration (V3) — the SEP owns it                                  */
 /* ------------------------------------------------------------------ */
@@ -628,7 +849,7 @@ SensorAdapterQueryExtendedInfo(
  * rather than pretending to accept data that would go nowhere.
  */
 static HRESULT WINAPI
-SensorAdapterQueryCalibrationFormats(
+SensorAdapterQueryCalibrationFormats_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PWINBIO_UUID     FormatArray,
     _In_    SIZE_T           FormatArraySize,
@@ -648,7 +869,20 @@ SensorAdapterQueryCalibrationFormats(
 }
 
 static HRESULT WINAPI
-SensorAdapterSetCalibrationFormat(
+SensorAdapterQueryCalibrationFormats(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PWINBIO_UUID     FormatArray,
+    _In_    SIZE_T           FormatArraySize,
+    _Out_   PSIZE_T          FormatCount
+    )
+{
+    HRESULT hr = SensorAdapterQueryCalibrationFormats_impl(Pipeline, FormatArray, FormatArraySize, FormatCount);
+    MesaTrace("SensorAdapterQueryCalibrationFormats", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterSetCalibrationFormat_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    PWINBIO_UUID     Format
     )
@@ -659,7 +893,18 @@ SensorAdapterSetCalibrationFormat(
 }
 
 static HRESULT WINAPI
-SensorAdapterAcceptCalibrationData(
+SensorAdapterSetCalibrationFormat(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    PWINBIO_UUID     Format
+    )
+{
+    HRESULT hr = SensorAdapterSetCalibrationFormat_impl(Pipeline, Format);
+    MesaTrace("SensorAdapterSetCalibrationFormat", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterAcceptCalibrationData_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    PUCHAR           CalibrationBuffer,
     _In_    SIZE_T           CalibrationBufferSize
@@ -669,6 +914,18 @@ SensorAdapterAcceptCalibrationData(
     UNREFERENCED_PARAMETER(CalibrationBuffer);
     UNREFERENCED_PARAMETER(CalibrationBufferSize);
     return E_NOTIMPL;
+}
+
+static HRESULT WINAPI
+SensorAdapterAcceptCalibrationData(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    PUCHAR           CalibrationBuffer,
+    _In_    SIZE_T           CalibrationBufferSize
+    )
+{
+    HRESULT hr = SensorAdapterAcceptCalibrationData_impl(Pipeline, CalibrationBuffer, CalibrationBufferSize);
+    MesaTrace("SensorAdapterAcceptCalibrationData", hr);
+    return hr;
 }
 
 /* ------------------------------------------------------------------ */
@@ -681,7 +938,7 @@ SensorAdapterAcceptCalibrationData(
  * SEP, not at Windows. Refusing is the accurate answer, not a gap.
  */
 static HRESULT WINAPI
-SensorAdapterAsyncImportRawBuffer(
+SensorAdapterAsyncImportRawBuffer_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    PUCHAR           RawBufferAddress,
     _In_    SIZE_T           RawBufferSize,
@@ -701,7 +958,21 @@ SensorAdapterAsyncImportRawBuffer(
 }
 
 static HRESULT WINAPI
-SensorAdapterAsyncImportSecureBuffer(
+SensorAdapterAsyncImportRawBuffer(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    PUCHAR           RawBufferAddress,
+    _In_    SIZE_T           RawBufferSize,
+    _Outptr_ PUCHAR         *ResultBufferAddress,
+    _Out_opt_ SIZE_T        *ResultBufferSize
+    )
+{
+    HRESULT hr = SensorAdapterAsyncImportRawBuffer_impl(Pipeline, RawBufferAddress, RawBufferSize, ResultBufferAddress, ResultBufferSize);
+    MesaTrace("SensorAdapterAsyncImportRawBuffer", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterAsyncImportSecureBuffer_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _In_    GUID             SecureBufferIdentifier,
     _In_    PUCHAR           MetadataBufferAddress,
@@ -723,7 +994,22 @@ SensorAdapterAsyncImportSecureBuffer(
 }
 
 static HRESULT WINAPI
-SensorAdapterQueryPrivateSensorType(
+SensorAdapterAsyncImportSecureBuffer(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_    GUID             SecureBufferIdentifier,
+    _In_    PUCHAR           MetadataBufferAddress,
+    _In_    SIZE_T           MetadataBufferSize,
+    _Outptr_ PUCHAR         *ResultBufferAddress,
+    _Out_opt_ SIZE_T        *ResultBufferSize
+    )
+{
+    HRESULT hr = SensorAdapterAsyncImportSecureBuffer_impl(Pipeline, SecureBufferIdentifier, MetadataBufferAddress, MetadataBufferSize, ResultBufferAddress, ResultBufferSize);
+    MesaTrace("SensorAdapterAsyncImportSecureBuffer", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterQueryPrivateSensorType_impl(
     _Inout_ PWINBIO_PIPELINE Pipeline,
     _Out_   PUCHAR           TypeInfoBufferAddress,
     _In_    SIZE_T           TypeInfoBufferSize,
@@ -740,7 +1026,20 @@ SensorAdapterQueryPrivateSensorType(
 }
 
 static HRESULT WINAPI
-SensorAdapterConnectSecure(
+SensorAdapterQueryPrivateSensorType(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _Out_   PUCHAR           TypeInfoBufferAddress,
+    _In_    SIZE_T           TypeInfoBufferSize,
+    _Out_   SIZE_T          *TypeInfoDataSize
+    )
+{
+    HRESULT hr = SensorAdapterQueryPrivateSensorType_impl(Pipeline, TypeInfoBufferAddress, TypeInfoBufferSize, TypeInfoDataSize);
+    MesaTrace("SensorAdapterQueryPrivateSensorType", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterConnectSecure_impl(
     _Inout_ PWINBIO_PIPELINE                       Pipeline,
     _In_    const WINBIO_SECURE_CONNECTION_PARAMS *ConnectionParams,
     _Outptr_ WINBIO_SECURE_CONNECTION_DATA       **ConnectionData
@@ -756,7 +1055,19 @@ SensorAdapterConnectSecure(
 }
 
 static HRESULT WINAPI
-SensorAdapterStartCaptureEx(
+SensorAdapterConnectSecure(
+    _Inout_ PWINBIO_PIPELINE                       Pipeline,
+    _In_    const WINBIO_SECURE_CONNECTION_PARAMS *ConnectionParams,
+    _Outptr_ WINBIO_SECURE_CONNECTION_DATA       **ConnectionData
+    )
+{
+    HRESULT hr = SensorAdapterConnectSecure_impl(Pipeline, ConnectionParams, ConnectionData);
+    MesaTrace("SensorAdapterConnectSecure", hr);
+    return hr;
+}
+
+static HRESULT WINAPI
+SensorAdapterStartCaptureEx_impl(
     _Inout_ PWINBIO_PIPELINE      Pipeline,
     _In_    WINBIO_BIR_PURPOSE    Purpose,
     _In_    const UCHAR          *Nonce,
@@ -776,6 +1087,21 @@ SensorAdapterStartCaptureEx(
         return WINBIO_E_UNSUPPORTED_PROPERTY;
 
     return SensorAdapterStartCapture(Pipeline, Purpose, Overlapped);
+}
+
+static HRESULT WINAPI
+SensorAdapterStartCaptureEx(
+    _Inout_ PWINBIO_PIPELINE      Pipeline,
+    _In_    WINBIO_BIR_PURPOSE    Purpose,
+    _In_    const UCHAR          *Nonce,
+    _In_    SIZE_T                NonceSize,
+    _In_    WINBIO_BIR_DATA_FLAGS Flags,
+    _Out_   OVERLAPPED          **Overlapped
+    )
+{
+    HRESULT hr = SensorAdapterStartCaptureEx_impl(Pipeline, Purpose, Nonce, NonceSize, Flags, Overlapped);
+    MesaTrace("SensorAdapterStartCaptureEx", hr);
+    return hr;
 }
 
 /* ------------------------------------------------------------------ */
