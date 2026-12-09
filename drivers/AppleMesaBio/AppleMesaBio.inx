@@ -24,7 +24,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Biometric
 ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769359}
 Provider    = %ProviderName%
-DriverVer   = 12/08/2026,0.1.14.0
+DriverVer   = 12/08/2026,0.1.15.0
 CatalogFile = AppleMesaBio.cat
 PnpLockdown = 1
 
@@ -85,10 +85,12 @@ ErrorControl  = 1
 ServiceBinary = %13%\AppleMesaBio.sys
 AddReg        = AppleMesaBio_Service_AddReg
 
-; Stage 1 safe default: strictly read-only xART (XartWrites = 0).
-; Set XartWrites = 1 only when guarded Stage 2 writes are explicitly desired.
+; Guarded xART writes are on by default (XartWrites = 1): fingerprint
+; enrolment and catacomb persistence need them, and XartGuardLevel 1 keeps
+; every record another OS created read-only. NOCLOBBER keeps a value an
+; administrator set (XartWrites = 0 makes the store strictly read-only).
 [AppleMesaBio_Service_AddReg]
-HKR, Parameters, "XartWrites",     0x00010001, 0
+HKR, Parameters, "XartWrites",     0x00010003, 1
 HKR, Parameters, "XartGuardLevel", 0x00010001, 1
 
 ; The "database" is the enclave; nothing is stored on disk. AutoCreate/AutoName

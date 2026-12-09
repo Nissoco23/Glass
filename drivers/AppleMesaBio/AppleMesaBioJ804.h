@@ -181,6 +181,8 @@ typedef struct _MESA_J804_BACKEND {
     uint32_t                DiagPolicyLen, DiagPolicyW0, DiagPolicyW1, DiagPolicyW2, DiagPolicyW3;
     uint32_t                DiagProtUnlock;
     uint32_t                DiagMatchFails;
+    BOOLEAN                 KsPersistenceOwed;  /* a template update is not yet saved */
+    uint32_t                DiagPostMatch, DiagBgOps, DiagTemplateUpdates, DiagPersistFails;
     MESA_J804_SLOT_MAP      EnrolBaseline[MESA_BIO_MAX_SLOTS]; /* identities before BEGIN_ENROL */
     uint32_t                DiagRebringups;
     uint32_t                DiagAssessErr;
@@ -216,6 +218,8 @@ VOID MesaJ804KsPublishDiag(PMESA_J804_BACKEND B);
 int  MesaJ804KsSaveIndex(PMESA_J804_BACKEND B, const mesa_bio_index_t *Index);
 int  MesaJ804KsLoadIndex(PMESA_J804_BACKEND B, mesa_bio_index_t *Index);
 VOID MesaJ804PruneOrphans(PMESA_J804_BACKEND B, const mesa_bio_index_t *Index);
+VOID MesaJ804KsBeforeMatch(PMESA_J804_BACKEND B);
+VOID MesaJ804KsAfterMatch(PMESA_J804_BACKEND B);
 
 /*
  * Probe ACPI translated resources for a J804 Touch ID device (5 memory windows

@@ -5,8 +5,8 @@
  * Implements:
  *   - 5-window ACPI resource mapping (MmMapIoSpaceEx, non-executable)
  *   - Paired 64-bit SEP post-office mailbox transport & inline xARM service
- *   - J8XART HVC client with Stage 1 read-only default (XartWrites == 0) and
- *     Stage 2 xart_guard-protected writes (XartWrites == 1)
+ *   - J8XART HVC client with xart_guard-protected writes by default
+ *     (XartWrites == 1) and a strictly read-only mode (XartWrites == 0)
  *   - Apple SPI2 (spi-1,spimc) polled controller with 20 ns HW CS & mode 2
  *   - Mesa V3 (0x3356) power-cycle, nonce-session authentication, patch load,
  *     encrypted parameter exchange, and runtime calibration/MSRK loading
@@ -197,8 +197,8 @@ MesaJ804ReadRegistryPolicy(
     DECLARE_CONST_UNICODE_STRING(valWrites, L"XartWrites");
     DECLARE_CONST_UNICODE_STRING(valGuard,  L"XartGuardLevel");
 
-    /* Stage 1 safe default: strictly read-only, guard level 1. */
-    B->XartWritesRequested = 0U;
+    /* Default: guarded writes (enrolment needs them), guard level 1. */
+    B->XartWritesRequested = 1U;
     B->XartGuardLevel      = 1U;
 
     st = WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ,
@@ -2298,6 +2298,7 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
     mesa_j804_assess_info_t assess;
     int for_enrol = (B->CapturePurpose == MESA_BIO_PURPOSE_ENROLL) ? 1 : 0;
     uint32_t enrol_index = B->EnrolCounter;
+    BOOLEAN match_answered = FALSE;
     int rc;
 
     if (for_enrol)
@@ -2454,6 +2455,7 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
         mesa_j804_match_result_t mr;
         rc = MesaJ804SbioTransfer(B, MESA_SBIO_OP_MATCH_RESULT, NULL, 0U,
                                   &sbio_err, B->TransferBuf, B->TransferBufSize, &rx_len);
+        match_answered = (rc == MESA_BIO_OK) ? TRUE : FALSE;
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_MATCH_POLICY, NULL, 0U, NULL, 0U, NULL);
         (void)MesaJ804SbioCallOk(B, MESA_SBIO_OP_IMAGE_CLEANUP, NULL, 0U, NULL, 0U, NULL);
 
@@ -2477,6 +2479,10 @@ MesaJ804ProcessCapturedFrame(PMESA_J804_BACKEND B, uint32_t FrameLen)
     }
 
     MesaJ804CompleteCapture(B, &res);
+
+    /* The match is already reported; now persist what it changed (Linux run_verify). */
+    if (match_answered)
+        MesaJ804KsAfterMatch(B);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2738,6 +2744,8 @@ static int J804BeginCapture(void *Self, mesa_bio_purpose_t Purpose,
         (void)MesaJ804RefreshSlots(B);
         for (i = 0U; i < MESA_BIO_MAX_SLOTS; i++)
             any = any || B->SlotMap[i].Valid;
+        if (any && B->IndexHasRecords)
+            MesaJ804KsBeforeMatch(B);
         if (any && B->IndexHasRecords) {
             uint8_t cmd[MESA_SCRD_MAX_CMD_LEN];
             uint8_t reply[128];

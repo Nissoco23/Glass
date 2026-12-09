@@ -120,7 +120,7 @@ static VOID KsEnrolStep(PMESA_J804_BACKEND B, uint32_t Step, uint32_t Status)
 VOID MesaJ804KsPublishDiag(PMESA_J804_BACKEND B)
 {
     WDFKEY key = NULL;
-    struct { PCWSTR n; uint32_t v; } vals[6];
+    struct { PCWSTR n; uint32_t v; } vals[11];
     ULONG i;
 
     if (B == NULL || B->Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -140,6 +140,11 @@ VOID MesaJ804KsPublishDiag(PMESA_J804_BACKEND B)
     vals[4].n = L"DiagEnrolStatus";  vals[4].v = B->DiagEnrolStatus;
     vals[5].n = L"DiagXartRefusals";
     vals[5].v = (B->XartStore != NULL) ? B->XartStore->guard.refusals : 0U;
+    vals[6].n = L"DiagPostMatch";       vals[6].v = B->DiagPostMatch;
+    vals[7].n = L"DiagBgOps";           vals[7].v = B->DiagBgOps;
+    vals[8].n = L"DiagTemplateUpdates"; vals[8].v = B->DiagTemplateUpdates;
+    vals[9].n = L"DiagPersistFails";    vals[9].v = B->DiagPersistFails;
+    vals[10].n = L"DiagPersistOwed";    vals[10].v = B->KsPersistenceOwed ? 1U : 0U;
 
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
             WdfDeviceGetDriver(B->Device), KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key)))
@@ -1004,6 +1009,7 @@ static int KsRestoreCatacomb(PMESA_J804_BACKEND B, int32_t Who)
 }
 
 static int KsPasscodeValidatedAcm(PMESA_J804_BACKEND B, uint8_t Acm[MESA_SCRD_ACM_HANDLE_LEN]);
+static int KsHandleBgOps(PMESA_J804_BACKEND B, ULONG WaitMs);
 
 /*
  * Linux establish_scrd_match_context / refresh_match_credential: after the
@@ -1054,6 +1060,9 @@ static VOID KsRestoreAll(PMESA_J804_BACKEND B)
                                B->TransferBuf, B->TransferBufSize, NULL) == MESA_BIO_OK)
             B->DiagKsFlags |= KSF_VIEW_SYNCED;
         KsMatchCredential(B);
+        if (B->XartStore != NULL && B->XartStore->writes_enabled &&
+            KsHandleBgOps(B, 0U) != MESA_BIO_OK)
+            B->DiagPersistFails++;
         KsStep(B, 69U, 0U);
     }
 }
@@ -1567,4 +1576,155 @@ int MesaJ804KsLoadIndex(PMESA_J804_BACKEND B, mesa_bio_index_t *Index)
     ExFreePoolWithTag(file, KS_TAG);
     MesaJ804KsPublishDiag(B);
     return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Template persistence after matches (Linux handle_bg_ops,            */
+/* persist_template_update, finish_owed_persistence, save_after_match) */
+/* ------------------------------------------------------------------ */
+
+#define KS_BG_OPS_RESULT_LEN        0xC8EU
+#define KS_BG_OPS_WAIT_MS           1000U
+#define KS_SAVE_PENDING_WAIT_MS     10000U
+#define KS_SAVE_PENDING_POLL_MS     50U
+
+static BOOLEAN KsWritable(PMESA_J804_BACKEND B)
+{
+    return (B->XartStore != NULL && B->XartStore->writes_enabled && B->KsDesignated &&
+            B->KsSnapshotBound) ? TRUE : FALSE;
+}
+
+/* A template update leaves user then master save-pending; macOS saves them as a pair. */
+static int KsFinishOwed(PMESA_J804_BACKEND B)
+{
+    uint32_t user = 0U, master = 0U;
+
+    if (!B->KsPersistenceOwed)
+        return MESA_BIO_OK;
+    if (KsComponentState(B, (int32_t)KS_USER_ID, &user) != MESA_BIO_OK)
+        return MESA_BIO_EIO;
+    if ((user & MESA_SBIO_COMP_SAVE_PENDING) != 0U &&
+        KsSaveCatacomb(B, (int32_t)KS_USER_ID) != MESA_BIO_OK)
+        return MESA_BIO_EIO;
+    /* The master goes last, whether or not it reports a pending save of its own. */
+    if (KsComponentState(B, KS_CATACOMB_MASTER, &master) != MESA_BIO_OK ||
+        (master & MESA_SBIO_COMP_ACTIVE) == 0U ||
+        KsSaveCatacomb(B, KS_CATACOMB_MASTER) != MESA_BIO_OK)
+        return MESA_BIO_EIO;
+    if (KsComponentState(B, (int32_t)KS_USER_ID, &user) != MESA_BIO_OK ||
+        KsComponentState(B, KS_CATACOMB_MASTER, &master) != MESA_BIO_OK ||
+        (user & MESA_SBIO_COMP_ACTIVE) == 0U || (user & MESA_SBIO_COMP_SAVE_PENDING) != 0U ||
+        (master & MESA_SBIO_COMP_ACTIVE) == 0U || (master & MESA_SBIO_COMP_SAVE_PENDING) != 0U)
+        return MESA_BIO_EIO;
+    if (KsResnapshotBag(B) != MESA_BIO_OK)
+        return MESA_BIO_EIO;
+    B->KsPersistenceOwed = FALSE;
+    return MESA_BIO_OK;
+}
+
+static int KsPersistTemplateUpdate(PMESA_J804_BACKEND B)
+{
+    uint32_t state = 0U, waited = 0U;
+
+    B->KsPersistenceOwed = TRUE;
+    B->DiagTemplateUpdates++;
+    for (;;) {
+        if (KsComponentState(B, (int32_t)KS_USER_ID, &state) == MESA_BIO_OK &&
+            (state & MESA_SBIO_COMP_ACTIVE) != 0U && (state & MESA_SBIO_COMP_SAVE_PENDING) != 0U)
+            break;
+        if (waited >= KS_SAVE_PENDING_WAIT_MS)
+            return MESA_BIO_ETIMEDOUT;
+        MesaJ804SleepMs(KS_SAVE_PENDING_POLL_MS);
+        (void)MesaJ804PumpMailbox(B, 16U);
+        waited += KS_SAVE_PENDING_POLL_MS;
+    }
+    if (KsSaveCatacomb(B, (int32_t)KS_USER_ID) != MESA_BIO_OK)
+        return MESA_BIO_EIO;
+    return KsFinishOwed(B);
+}
+
+/* Collects an announced background result (waiting up to WaitMs for one) and persists an update. */
+static int KsHandleBgOps(PMESA_J804_BACKEND B, ULONG WaitMs)
+{
+    ULONGLONG deadline = MesaJ804NowMs() + WaitMs;
+    size_t rx = 0U;
+    uint32_t err = 0xFFFFFFFFU;
+    int rc;
+
+    for (;;) {
+        (void)MesaJ804PumpMailbox(B, 16U);
+        if (B->BgOpsPending || MesaJ804NowMs() >= deadline)
+            break;
+        MesaJ804SleepMs(10U);
+    }
+    if (!B->BgOpsPending)
+        return MESA_BIO_OK;
+    B->BgOpsPending = FALSE;
+    rc = MesaJ804SbioTransfer(B, MESA_SBIO_OP_BG_OPS_RESULT, NULL, 0U, &err,
+                              B->TransferBuf, B->TransferBufSize, &rx);
+    if (rc != MESA_BIO_OK || (err & 0xFFFFU) != MESA_SBIO_STATUS_OK || rx != KS_BG_OPS_RESULT_LEN) {
+        B->BgOpsPending = TRUE;     /* collect it again before the next match */
+        mesa_secure_zero(B->TransferBuf, rx);
+        return MESA_BIO_EIO;
+    }
+    B->DiagBgOps++;
+    {
+        BOOLEAN present = mesa_le16_read(B->TransferBuf) != 0U;
+        BOOLEAN updated = mesa_le16_read(B->TransferBuf + 2U) != 0U;
+        mesa_secure_zero(B->TransferBuf, rx);
+        if (present && updated)
+            return KsPersistTemplateUpdate(B);
+    }
+    return MESA_BIO_OK;
+}
+
+/* Before a match: a template update still owed is persisted first (Linux run_verify). */
+VOID MesaJ804KsBeforeMatch(PMESA_J804_BACKEND B)
+{
+    if (!KsWritable(B))
+        return;
+    if (KsHandleBgOps(B, 0U) != MESA_BIO_OK || KsFinishOwed(B) != MESA_BIO_OK) {
+        B->DiagPersistFails++;
+        MesaJ804KsPublishDiag(B);
+    }
+}
+
+/*
+ * After the enclave answered a match (match or no-match): SAVE_LOCKOUT, the
+ * background result and any template update, then save_after_match -- user
+ * then master when save-pending, both with host files -- and a fresh
+ * snapshot of the designated bag. A failure is owed to the next match.
+ */
+VOID MesaJ804KsAfterMatch(PMESA_J804_BACKEND B)
+{
+    static const int32_t order[2] = { KS_USER_ID, KS_CATACOMB_MASTER };
+    uint32_t state = 0U;
+    ULONG i;
+    int rc = MESA_BIO_OK;
+
+    if (!KsWritable(B))
+        return;
+    B->DiagPostMatch++;
+    (void)KsSaveLockout(B);
+    if (KsHandleBgOps(B, KS_BG_OPS_WAIT_MS) != MESA_BIO_OK)
+        rc = MESA_BIO_EIO;
+    for (i = 0; i < RTL_NUMBER_OF(order) && rc == MESA_BIO_OK; i++) {
+        if (KsComponentState(B, order[i], &state) != MESA_BIO_OK ||
+            (state & MESA_SBIO_COMP_ACTIVE) == 0U) {
+            rc = MESA_BIO_EIO;
+            break;
+        }
+        if ((state & MESA_SBIO_COMP_SAVE_PENDING) != 0U &&
+            KsSaveCatacomb(B, order[i]) != MESA_BIO_OK)
+            rc = MESA_BIO_EIO;
+        else if (!KsFileExists(B, KsCatacombFile(order[i])))
+            rc = MESA_BIO_EIO;
+    }
+    if (rc == MESA_BIO_OK && KsResnapshotBag(B) != MESA_BIO_OK)
+        rc = MESA_BIO_EIO;
+    if (rc != MESA_BIO_OK) {
+        B->KsPersistenceOwed = TRUE;
+        B->DiagPersistFails++;
+    }
+    MesaJ804KsPublishDiag(B);
 }
