@@ -480,35 +480,56 @@ tritonDiscard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
     TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !hResourceOrView) return;
-    /* D3D11.1 DiscardView/Resource ignore the rect array. */
-    (void)pRects; (void)NumRects;
+    /* This DDI also carries DiscardView1's rect list. Dropping the rects and
+     * forwarding a whole-view DiscardView turned "these rects are undefined"
+     * into "the whole surface is undefined": DXVK defers that as a
+     * LOAD_OP_DONT_CARE on the next render pass, and Honeykrisp then stores
+     * the full render area without loading it, wiping everything outside the
+     * rects. DComp updates sub-rects of shared atlas surfaces this way, so
+     * cached icons/text in the same atlas vanished or came back faint.
+     * Forward the rects; DXVK's DiscardView1 ignores rect discards (a discard
+     * is only a hint). Driver key AgxwDiscardRectsWhole=1 (REG_DWORD)
+     * restores the old whole-view behaviour for A/B on hardware. */
+    const D3D11_RECT *rects = (const D3D11_RECT *)(pRects);
+    UINT nrects = rects ? NumRects : 0u;
+    if (nrects != 0u && tritonFdDiscardRectsWhole())
+        nrects = 0u;
     if (HandleType == D3D10DDI_HT_RESOURCE) {
         PTRITON_RESOURCE r = (PTRITON_RESOURCE)(hResourceOrView);
+        /* DiscardResource has no rect form; never widen a rect discard. */
+        if (nrects != 0u) return;
         if (r && r->pResource)
             ID3D11DeviceContext1_DiscardResource(pD->pCtx1, r->pResource);
     } else {
+        ID3D11View *view = NULL;
         switch (HandleType) {
         case D3D10DDI_HT_SHADERRESOURCEVIEW: {
             PTRITON_SRVIEW v = (PTRITON_SRVIEW)(hResourceOrView);
-            if (v && v->pSRV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pSRV);
+            view = v ? (ID3D11View *)v->pSRV : NULL;
             break;
         }
         case D3D10DDI_HT_RENDERTARGETVIEW: {
             PTRITON_RTVIEW v = (PTRITON_RTVIEW)(hResourceOrView);
-            if (v && v->pRTV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pRTV);
+            view = v ? (ID3D11View *)v->pRTV : NULL;
             break;
         }
         case D3D10DDI_HT_DEPTHSTENCILVIEW: {
             PTRITON_DSVIEW v = (PTRITON_DSVIEW)(hResourceOrView);
-            if (v && v->pDSV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pDSV);
+            view = v ? (ID3D11View *)v->pDSV : NULL;
             break;
         }
         case D3D11DDI_HT_UNORDEREDACCESSVIEW: {
             PTRITON_UAVIEW v = (PTRITON_UAVIEW)(hResourceOrView);
-            if (v && v->pUAV) ID3D11DeviceContext1_DiscardView(pD->pCtx1, (ID3D11View *)v->pUAV);
+            view = v ? (ID3D11View *)v->pUAV : NULL;
             break;
         }
         default: break;
+        }
+        if (view != NULL) {
+            if (nrects != 0u)
+                ID3D11DeviceContext1_DiscardView1(pD->pCtx1, view, rects, nrects);
+            else
+                ID3D11DeviceContext1_DiscardView(pD->pCtx1, view);
         }
     }
 }
@@ -574,17 +595,37 @@ tritonCheckDirectFlipSupport(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D
      * allocation.  Requiring a real hKMAllocation on both sides keeps the
      * answer to surfaces we actually own; geometry and format must match
      * because the flip retargets scanout without any conversion. */
+    /* IsPresentable alone is not "scannable": OpenResource marks EVERY
+     * opened shared surface presentable, so in dwm.exe an application's
+     * flip-model buffer (an ordinary shared texture: optimal/twiddled, maybe
+     * lossless-compressed, WRITEBACK, GPU-written through the KMD's shadow
+     * pages) passed this check, DWM DirectFlipped it, and DCP scanned its
+     * pages as tight linear BGRA. GDI/DWM captures stay clean (they compose),
+     * the panel shows tile-shaped garbage, stale page contents and magenta
+     * compressed blocks. Only a measured tight-linear scanout allocation
+     * (IsLinearScanout, row pitch = width * 4) may replace DWM's primary.
+     * Driver key AgxwDirectFlipAny=1 (REG_DWORD) restores the old answer. */
     if (pD == NULL || a == NULL || b == NULL)
         return;
-    if (a->IsPresentable && b->IsPresentable &&
-        a->hKMAllocation != 0u && b->hKMAllocation != 0u &&
-        a->Width == b->Width && a->Height == b->Height &&
-        a->Format == b->Format)
-        *pSupported = TRUE;
-    TR_LOG("CheckDirectFlipSupport flags=0x%08x a=%ux%u fmt=%u pres=%d "
-           "b=%ux%u fmt=%u pres=%d -> %d",
+    {
+        BOOL any = tritonFdDirectFlipAny();
+        BOOL linear =
+            a->IsLinearScanout && b->IsLinearScanout &&
+            a->ScanoutRowPitch == (SIZE_T)a->Width * 4u &&
+            b->ScanoutRowPitch == (SIZE_T)b->Width * 4u;
+
+        if (a->IsPresentable && b->IsPresentable &&
+            a->hKMAllocation != 0u && b->hKMAllocation != 0u &&
+            a->Width == b->Width && a->Height == b->Height &&
+            a->Format == b->Format && (linear || any))
+            *pSupported = TRUE;
+    }
+    TR_LOG("CheckDirectFlipSupport flags=0x%08x a=%ux%u fmt=%u pres=%d lin=%d "
+           "b=%ux%u fmt=%u pres=%d lin=%d -> %d",
            flags, a->Width, a->Height, (UINT)a->Format, a->IsPresentable ? 1 : 0,
+           a->IsLinearScanout ? 1 : 0,
            b->Width, b->Height, (UINT)b->Format, b->IsPresentable ? 1 : 0,
+           b->IsLinearScanout ? 1 : 0,
            *pSupported ? 1 : 0);
 }
 

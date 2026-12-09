@@ -41,6 +41,8 @@ static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
 static LONG g_fd_lines;
 static LONG g_fd_env_set;                /* this DLL set FD_ENV (tail SET) */
+static DWORD g_fd_discard_rects_whole;   /* AgxwDiscardRectsWhole, 0 if absent */
+static DWORD g_fd_direct_flip_any;       /* AgxwDirectFlipAny, 0 if absent */
 
 /* One admission switch: the input tritonFdGateDecide() takes. */
 static struct triton_fd_dword
@@ -109,10 +111,33 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                        &g_fd_test_status, &g_fd_test_raw);
         g_fd_all = tritonFdReadSwitch(key, L"AgxwFirstDrawAll",
                                       &g_fd_all_status, &g_fd_all_raw);
+        size = sizeof(g_fd_discard_rects_whole);
+        if (RegGetValueW(key, NULL, L"AgxwDiscardRectsWhole",
+                         RRF_RT_REG_DWORD, NULL, &g_fd_discard_rects_whole,
+                         &size) != ERROR_SUCCESS)
+            g_fd_discard_rects_whole = 0u;
+        size = sizeof(g_fd_direct_flip_any);
+        if (RegGetValueW(key, NULL, L"AgxwDirectFlipAny", RRF_RT_REG_DWORD,
+                         NULL, &g_fd_direct_flip_any, &size) != ERROR_SUCCESS)
+            g_fd_direct_flip_any = 0u;
         RegCloseKey(key);
     }
     g_fd_status = status;
     return TRUE;
+}
+
+int
+tritonFdDiscardRectsWhole(void)
+{
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    return g_fd_discard_rects_whole == 1u;
+}
+
+int
+tritonFdDirectFlipAny(void)
+{
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    return g_fd_direct_flip_any == 1u;
 }
 
 void

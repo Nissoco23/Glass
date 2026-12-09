@@ -39,6 +39,16 @@ void tritonFdLogStack(const char *who);
 /* Nonzero only when the driver key has AgxwFirstDrawPresent (REG_DWORD) =
  * TRITON_FD_MAGIC: the real present path. Otherwise LOOK ONLY. */
 int tritonFdPresentReal(void);
+/* Nonzero only when the driver key has AgxwDiscardRectsWhole (REG_DWORD) = 1:
+ * the old (wrong) behaviour of widening a rect discard (DiscardView1) to the
+ * whole view, kept for A/B on hardware. Absent or any other value: rects are
+ * honoured. */
+int tritonFdDiscardRectsWhole(void);
+/* Nonzero only when the driver key has AgxwDirectFlipAny (REG_DWORD) = 1: the
+ * old CheckDirectFlipSupport answer (any presentable pair of equal shape),
+ * which let DWM DirectFlip non-linear application buffers to DCP. Absent or
+ * any other value: only tight-linear scanout allocations are flippable. */
+int tritonFdDirectFlipAny(void);
 /* Device call map, first-draw (latch winner) process only. */
 int tritonFdMapOn(void);
 void tritonFdRuntimeError(const char *where, HRESULT hr);
