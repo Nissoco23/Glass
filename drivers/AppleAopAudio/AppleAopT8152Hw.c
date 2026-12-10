@@ -2836,6 +2836,7 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
         struct ntasi_tas2764_write script[4];
         size_t count = 0u;
         UCHAR wantDvc;
+        UCHAR scriptDvc;
 
         WdfSpinLockAcquire(State->DmaLock);
         wantDvc = T8152SpkDvcLocked(State, i, T8152Now100ns());
@@ -2843,7 +2844,13 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
         wantDvc = T8152IsJ813(State) ? ntasi_t8142_clamp_dvc(wantDvc)
                                      : ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
 
-        if (ntasi_tas2764_build_output_enable_script(wantDvc, script,
+        /* The shared output-enable script clamps to the TAS2764 -20 dB floor
+         * (and its audit refuses anything louder), so it writes scriptDvc, not
+         * a J813 ceiling above -20 dB. Verify and record what it really wrote;
+         * the 1 s DVC update then moves the amp to wantDvc (direct write plus
+         * readback). Verifying wantDvc here tripped TRIP_I2C at a 0 dB ceiling. */
+        scriptDvc = ntasi_tas2764_clamp_dvc(wantDvc);
+        if (ntasi_tas2764_build_output_enable_script(scriptDvc, script,
                                                      RTL_NUMBER_OF(script), &count) !=
             NTASI_TAS2764_OK) {
             T8152EmergencyDropSdz(State, "amp output-enable script failed");
@@ -2856,11 +2863,11 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
         }
         if (T8152IsJ813(State)) {
             /* J813: the level ceiling lives in this register; prove it took. */
-            status = T8152J813VerifyDvc(State, i, wantDvc);
+            status = T8152J813VerifyDvc(State, i, scriptDvc);
             if (!NT_SUCCESS(status))
                 return status;
         }
-        State->AmpDvcCurrent[i] = wantDvc;
+        State->AmpDvcCurrent[i] = scriptDvc;
     }
 
     T8152SleepMs(7u); /* output ramp */
