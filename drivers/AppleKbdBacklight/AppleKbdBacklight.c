@@ -5,6 +5,12 @@
 
 #include "../ApplePmgr/ApplePmgrCore.h"
 
+/* GUID_CONSOLE_DISPLAY_STATE (wdm.h), defined here so no extra library is
+ * needed: 0 off, 1 on, 2 dimmed. */
+DEFINE_GUID(APPLE_KBL_GUID_CONSOLE_DISPLAY_STATE,
+    0x6fe69556, 0x704a, 0x47a0,
+    0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
+
 #ifndef APPLE_KBL_ENABLE_DIAGNOSTICS
 #define APPLE_KBL_ENABLE_DIAGNOSTICS 1
 #endif
@@ -167,6 +173,20 @@ AppleKblApplyBrightness(
     return STATUS_SUCCESS;
 }
 
+/* The level to show: dark while the display is off or the keyboard is idle.
+ * Caller holds StateLock. */
+static
+ULONG
+AppleKblEffectiveTarget(
+    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
+    )
+{
+    if (Context->DisplayOff || Context->Idle)
+        return 0u;
+    return apple_kbl_la_target_brightness(
+        &Context->LampArray, Context->AutonomousBrightness);
+}
+
 /*
  * Recompute the level from the LampArray state and the driver-owned level,
  * and program it when powered; otherwise D0 entry programs it.  Caller
@@ -178,8 +198,7 @@ AppleKblRefreshLocked(
     _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
     )
 {
-    ULONG target = apple_kbl_la_target_brightness(
-        &Context->LampArray, Context->AutonomousBrightness);
+    ULONG target = AppleKblEffectiveTarget(Context);
 
     if (!Context->PoweredOn) {
         Context->Brightness = target;
@@ -318,12 +337,124 @@ AppleKblCreateLampArray(
             "LampArray VHF start status=%08lx\n", status);
 }
 
+/* (Re)start the idle countdown; a running timer is restarted. */
+static
+VOID
+AppleKblRestartIdleTimer(
+    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
+    )
+{
+    if (Context->IdleTimer != NULL && Context->IdleOffSeconds != 0u)
+        (VOID)WdfTimerStart(Context->IdleTimer,
+                            WDF_REL_TIMEOUT_IN_SEC(Context->IdleOffSeconds));
+}
+
+/* Input seen, or the display came back: light up again if idle. */
+static
+VOID
+AppleKblUserActive(
+    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context
+    )
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Context->StateLock, &irql);
+    if (Context->Idle) {
+        Context->Idle = FALSE;
+        (VOID)AppleKblRefreshLocked(Context);
+    }
+    KeReleaseSpinLock(&Context->StateLock, irql);
+    AppleKblRestartIdleTimer(Context);
+}
+
+VOID
+AppleKblEvtIdleTimer(
+    WDFTIMER Timer
+    )
+{
+    PAPPLE_KBL_DEVICE_CONTEXT context =
+        AppleKblGetDeviceContext(WdfTimerGetParentObject(Timer));
+    KIRQL irql;
+
+    KeAcquireSpinLock(&context->StateLock, &irql);
+    if (!context->Idle) {
+        context->Idle = TRUE;
+        (VOID)AppleKblRefreshLocked(context);
+        KBL_LOG(DPFLTR_INFO_LEVEL, "idle %lus: off\n", context->IdleOffSeconds);
+    }
+    KeReleaseSpinLock(&context->StateLock, irql);
+}
+
+static
+NTSTATUS
+AppleKblDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID CallbackContext
+    )
+{
+    PAPPLE_KBL_DEVICE_CONTEXT context = (PAPPLE_KBL_DEVICE_CONTEXT)CallbackContext;
+    BOOLEAN off;
+    KIRQL irql;
+
+    if (context == NULL || Value == NULL || ValueLength < sizeof(ULONG) ||
+        !IsEqualGUID(SettingGuid, &APPLE_KBL_GUID_CONSOLE_DISPLAY_STATE))
+        return STATUS_SUCCESS;
+
+    off = *(PULONG)Value == 0u;
+    KeAcquireSpinLock(&context->StateLock, &irql);
+    if (context->DisplayOff != off) {
+        context->DisplayOff = off;
+        (VOID)AppleKblRefreshLocked(context);
+    }
+    KeReleaseSpinLock(&context->StateLock, irql);
+    KBL_LOG(DPFLTR_INFO_LEVEL, "display %s\n", off ? "off" : "on");
+    if (off) {
+        if (context->IdleTimer != NULL)
+            (VOID)WdfTimerStop(context->IdleTimer, FALSE);
+    } else {
+        /* Back from standby or a screen timeout (lid, power button or
+         * input): show the backlight again, as a fresh start. */
+        AppleKblUserActive(context);
+    }
+    return STATUS_SUCCESS;
+}
+
+static
+ULONG
+AppleKblReadIdleOffSeconds(
+    VOID
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(name, APPLE_KBL_IDLE_PARAMETER_NAME);
+    ULONG value = APPLE_KBL_DEFAULT_IDLE_OFF_SECONDS;
+    ULONG stored = 0u;
+    WDFKEY key = NULL;
+
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &stored)) &&
+            stored <= APPLE_KBL_MAX_IDLE_OFF_SECONDS)
+            value = stored;
+        WdfRegistryClose(key);
+    }
+    return value;
+}
+
 VOID
 AppleKblEvtDeviceCleanup(
     WDFOBJECT Object
     )
 {
     PAPPLE_KBL_DEVICE_CONTEXT context = AppleKblGetDeviceContext(Object);
+
+    if (context->DisplayNotifyHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(context->DisplayNotifyHandle);
+        context->DisplayNotifyHandle = NULL;
+    }
+    if (context->IdleTimer != NULL)
+        (VOID)WdfTimerStop(context->IdleTimer, TRUE);
 
     /* Synchronous delete at PASSIVE from device cleanup, as documented for
      * VHF source drivers; the VHF child is already removed by PnP here. */
@@ -401,6 +532,26 @@ AppleKblEvtDeviceAdd(
     context->AutonomousBrightness = AppleKblReadDefaultBrightness();
     context->Brightness = context->AutonomousBrightness;
     apple_kbl_la_init(&context->LampArray);
+    context->IdleOffSeconds = AppleKblReadIdleOffSeconds();
+    {
+        WDF_TIMER_CONFIG timerConfig;
+        WDF_OBJECT_ATTRIBUTES timerAttributes;
+
+        WDF_TIMER_CONFIG_INIT(&timerConfig, AppleKblEvtIdleTimer);
+        WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+        timerAttributes.ParentObject = device;
+        status = WdfTimerCreate(&timerConfig, &timerAttributes,
+                                &context->IdleTimer);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    /* Not fatal: without it the backlight only follows idle and F5/F6. */
+    if (!NT_SUCCESS(PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(device),
+            &APPLE_KBL_GUID_CONSOLE_DISPLAY_STATE,
+            AppleKblDisplayStateCallback, context,
+            &context->DisplayNotifyHandle)))
+        context->DisplayNotifyHandle = NULL;
 
     status = WdfDeviceCreateDeviceInterface(
         device, &GUID_DEVINTERFACE_APPLE_KBD_BACKLIGHT, NULL);
@@ -555,10 +706,9 @@ AppleKblEvtD0Entry(
      * is otherwise healthy and controllable through the IOCTL path. */
     KeAcquireSpinLock(&context->StateLock, &irql);
     context->PoweredOn = TRUE;
-    (VOID)AppleKblApplyBrightness(
-        context, apple_kbl_la_target_brightness(
-                     &context->LampArray, context->AutonomousBrightness));
+    (VOID)AppleKblApplyBrightness(context, AppleKblEffectiveTarget(context));
     KeReleaseSpinLock(&context->StateLock, irql);
+    AppleKblRestartIdleTimer(context);
     return STATUS_SUCCESS;
 }
 
@@ -642,8 +792,16 @@ AppleKblEvtIoDeviceControl(
         }
         KeAcquireSpinLock(&context->StateLock, &irql);
         context->AutonomousBrightness = payload->Brightness;
+        /* F5/F6 is input too: show the new level now. */
+        context->Idle = FALSE;
         status = AppleKblRefreshLocked(context);
         KeReleaseSpinLock(&context->StateLock, irql);
+        AppleKblRestartIdleTimer(context);
+        break;
+
+    case IOCTL_APPLE_KBL_ACTIVITY:
+        AppleKblUserActive(context);
+        status = STATUS_SUCCESS;
         break;
 
     default:
