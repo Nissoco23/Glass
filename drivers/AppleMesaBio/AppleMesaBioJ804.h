@@ -44,7 +44,18 @@ typedef struct _MESA_J804_BACKEND {
     mesa_xart_store_t      *XartStore;  /* NonPagedPoolNx allocation */
 
     /* Policy & state */
-    ULONG                   XartWritesRequested; /* 1 unless registry DWORD XartReadOnly != 0 */
+    ULONG                   XartWritesRequested; /* XartWrites (default 1) and not XartReadOnly */
+    /*
+     * Native xART write window (Windows owns the SSD): validated window from the handoff, the
+     * \Device\HarddiskN\Partition0 whose GPT matched it, and whether writes are still allowed
+     * this boot (cleared for good on any failed write or read-back).
+     */
+    mesa_j804_xart_window_t XartWindow;
+    BOOLEAN                 XartWindowValid;
+    BOOLEAN                 XartNative;
+    BOOLEAN                 XartNativeDisabled;
+    ULONG                   XartNativeWrites;
+    WCHAR                   XartDiskPath[48];
     ULONG                   XartGuardLevel;      /* Registry DWORD XartGuardLevel (1..2)  */
     BOOLEAN                 HwMapped;
     BOOLEAN                 SepAttached;

@@ -325,6 +325,23 @@ static int is_all_zero_16(const uint8_t b[16])
     return acc == 0U;
 }
 
+int mesa_j804_validate_xart_window(const mesa_j804_xart_window_t *w, uint32_t gl_blocks)
+{
+    if (w == NULL || w->magic != MESA_J804_XART_WINDOW_MAGIC ||
+        w->version != MESA_J804_XART_WINDOW_VERSION ||
+        w->block_size != 4096U ||
+        w->blocks != MESA_J804_EXPECTED_XART_BLOCKS || w->blocks != gl_blocks ||
+        is_all_zero_16(w->disk_guid) || is_all_zero_16(w->part_guid))
+        return MESA_BIO_EINVAL;
+    /* GPT: LBA 0..33 are the protective MBR and the primary table. */
+    if (w->part_first_lba < 34ULL || w->part_last_lba < w->part_first_lba ||
+        w->part_last_lba >= w->disk_blocks ||
+        w->first_lba < w->part_first_lba ||
+        w->first_lba > w->part_last_lba - (uint64_t)(w->blocks - 1U))
+        return MESA_BIO_EINVAL;
+    return MESA_BIO_OK;
+}
+
 int mesa_j804_validate_handoff(const mesa_j804_handoff_t *h, size_t region_size)
 {
     uint32_t required_flags;

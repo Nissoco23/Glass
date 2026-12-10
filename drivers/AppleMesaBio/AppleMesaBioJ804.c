@@ -16,6 +16,7 @@
 #include "AppleMesaBioJ804.h"
 
 #include <ntstrsafe.h>
+#include <ntdddisk.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -195,10 +196,11 @@ MesaJ804ReadRegistryPolicy(
     NTSTATUS st;
     ULONG val = 0;
     /*
-     * Opt-out only. The legacy "XartWrites" value is deliberately not read:
-     * INFs up to 0.1.14 wrote XartWrites = 0 on every install, so a stored 0
-     * cannot be told apart from an administrator's choice.
+     * XartWrites is the master switch: absent or non-zero means guarded writes (the default),
+     * 0 means read-only. The INF writes 1 without clobbering (0.1.17.0 on), so a fresh install
+     * starts with writes on. XartReadOnly = 1 still forces read-only.
      */
+    DECLARE_CONST_UNICODE_STRING(valWrites, L"XartWrites");
     DECLARE_CONST_UNICODE_STRING(valReadOnly, L"XartReadOnly");
     DECLARE_CONST_UNICODE_STRING(valGuard,  L"XartGuardLevel");
 
@@ -211,6 +213,8 @@ MesaJ804ReadRegistryPolicy(
     if (!NT_SUCCESS(st))
         return;
 
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &valWrites, &val)) && val == 0U)
+        B->XartWritesRequested = 0U;
     if (NT_SUCCESS(WdfRegistryQueryULong(key, &valReadOnly, &val)) && val != 0U)
         B->XartWritesRequested = 0U;
 
@@ -394,6 +398,283 @@ MesaJ804XartWriteBlockCb(void *Ctx, uint32_t BlockIndex,
                          NULL, NULL);
     mesa_secure_zero(stageVa, MESA_XART_BLOCK_SIZE);
     return ok ? MESA_BIO_OK : MESA_BIO_EIO;
+}
+
+/* ------------------------------------------------------------------ */
+/* Native xART write window (Windows owns the SSD)                     */
+/* ------------------------------------------------------------------ */
+
+/* ntifs.h only; exported by ntoskrnl. */
+NTSYSAPI NTSTATUS NTAPI ZwFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock);
+
+#define MESA_J804_XART_LOG_PATH L"\\??\\C:\\ProgramData\\AuroraMesaBio.log"
+#define MESA_J804_XART_MAX_DISKS 8U
+
+/* One line appended to C:\ProgramData\AuroraMesaBio.log (PASSIVE_LEVEL only). */
+static VOID
+MesaJ804FileLog(_In_ PMESA_J804_BACKEND B, _In_z_ const char *Line)
+{
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE h = NULL;
+    LARGE_INTEGER end;
+    char buf[320];
+    size_t len = 0U;
+
+    MesaJ804LogMsg(B, Line);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(RtlStringCbPrintfA(buf, sizeof(buf), "[AppleMesaBio %llu ms] %s\r\n",
+                                       (unsigned long long)MesaJ804NowMs(), Line)) ||
+        !NT_SUCCESS(RtlStringCbLengthA(buf, sizeof(buf), &len)))
+        return;
+    RtlInitUnicodeString(&path, MESA_J804_XART_LOG_PATH);
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                                 FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 FILE_OPEN_IF,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE |
+                                     FILE_WRITE_THROUGH,
+                                 NULL, 0U)))
+        return;
+    end.HighPart = -1;
+    end.LowPart = FILE_WRITE_TO_END_OF_FILE;
+    (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, buf, (ULONG)len, &end, NULL);
+    ZwClose(h);
+}
+
+static VOID
+MesaJ804Hex32(_In_reads_(32) const uint8_t *In, _Out_writes_(65) char *Out)
+{
+    static const char hex[] = "0123456789abcdef";
+    ULONG i;
+
+    for (i = 0U; i < 32U; i++) {
+        Out[2U * i] = hex[In[i] >> 4];
+        Out[2U * i + 1U] = hex[In[i] & 15U];
+    }
+    Out[64] = '\0';
+}
+
+static NTSTATUS
+MesaJ804OpenDisk(_In_z_ PCWSTR Path, _In_ BOOLEAN Write, _Out_ HANDLE *Out)
+{
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+
+    *Out = NULL;
+    RtlInitUnicodeString(&path, Path);
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    return ZwCreateFile(Out,
+                        (Write ? (FILE_READ_DATA | FILE_WRITE_DATA) : FILE_READ_DATA) | SYNCHRONIZE,
+                        &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE |
+                            (Write ? (FILE_WRITE_THROUGH | FILE_NO_INTERMEDIATE_BUFFERING) : 0U),
+                        NULL, 0U);
+}
+
+/*
+ * Exactly one disk must carry the window's GPT: DiskId, 4096-byte sectors, at least
+ * disk_blocks LBAs, and a partition with the iSC's unique GUID at exactly its range.
+ */
+static NTSTATUS
+MesaJ804XartFindDisk(_Inout_ PMESA_J804_BACKEND B)
+{
+    const mesa_j804_xart_window_t *w = &B->XartWindow;
+    const ULONG layoutSize = (ULONG)(FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) +
+                                     128U * sizeof(PARTITION_INFORMATION_EX));
+    DRIVE_LAYOUT_INFORMATION_EX *layout;
+    DISK_GEOMETRY_EX geo;
+    IO_STATUS_BLOCK iosb;
+    WCHAR path[48];
+    ULONG disk, i, matches = 0U;
+    NTSTATUS st;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    layout = (DRIVE_LAYOUT_INFORMATION_EX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, layoutSize,
+                                                            MESA_J804_POOL_TAG);
+    if (layout == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    for (disk = 0U; disk < MESA_J804_XART_MAX_DISKS; disk++) {
+        HANDLE h;
+        BOOLEAN part_ok = FALSE;
+
+        if (!NT_SUCCESS(RtlStringCbPrintfW(path, sizeof(path),
+                                           L"\\Device\\Harddisk%u\\Partition0", disk)) ||
+            !NT_SUCCESS(MesaJ804OpenDisk(path, FALSE, &h)))
+            continue;
+        RtlZeroMemory(&geo, sizeof(geo));
+        st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                                   NULL, 0U, &geo, sizeof(geo));
+        if (NT_SUCCESS(st)) {
+            RtlZeroMemory(layout, layoutSize);
+            st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+                                       IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0U, layout,
+                                       layoutSize);
+        }
+        ZwClose(h);
+        if (!NT_SUCCESS(st) || geo.Geometry.BytesPerSector != 4096U ||
+            geo.DiskSize.QuadPart < 0 ||
+            (ULONGLONG)geo.DiskSize.QuadPart / 4096ULL < w->disk_blocks ||
+            layout->PartitionStyle != PARTITION_STYLE_GPT ||
+            RtlCompareMemory(&layout->Gpt.DiskId, w->disk_guid, 16U) != 16U)
+            continue;
+        for (i = 0U; i < layout->PartitionCount && i < 128U; i++) {
+            const PARTITION_INFORMATION_EX *p = &layout->PartitionEntry[i];
+            if (p->PartitionStyle == PARTITION_STYLE_GPT &&
+                RtlCompareMemory(&p->Gpt.PartitionId, w->part_guid, 16U) == 16U &&
+                (ULONGLONG)p->StartingOffset.QuadPart == w->part_first_lba * 4096ULL &&
+                (ULONGLONG)p->PartitionLength.QuadPart ==
+                    (w->part_last_lba - w->part_first_lba + 1ULL) * 4096ULL)
+                part_ok = TRUE;
+        }
+        if (!part_ok)
+            continue;
+        matches++;
+        (void)RtlStringCbCopyW(B->XartDiskPath, sizeof(B->XartDiskPath), path);
+    }
+    ExFreePoolWithTag(layout, MESA_J804_POOL_TAG);
+    if (matches != 1U) {
+        B->XartDiskPath[0] = L'\0';
+        return STATUS_NOT_FOUND;
+    }
+    return STATUS_SUCCESS;
+}
+
+static int
+MesaJ804XartNativeArmCb(void *Ctx)
+{
+    PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Ctx;
+
+    if (B == NULL || B->XartWritesRequested == 0U || !B->XartNative || B->XartNativeDisabled)
+        return MESA_BIO_EIO;
+    if (!MesaJ804HvcCall(MESA_J804_HVC_OP_ARM_WRITES, MESA_J804_HVC_ARM_NATIVE_MAGIC,
+                         0ULL, NULL, NULL))
+        return MESA_BIO_EIO;
+    MesaJ804FileLog(B, "j804: xART native write window armed (Windows writes, EL2 copy follows)");
+    return MESA_BIO_OK;
+}
+
+/*
+ * One 4 KiB .gl block, only inside the published window, on the one disk whose GPT matched it:
+ * read the current block, write through (FUA) and flush, read back and compare, then let EL2
+ * update its copy. Any failure turns writes off for the rest of the boot.
+ */
+static int
+MesaJ804XartNativeWriteBlockCb(void *Ctx, uint32_t BlockIndex,
+                               const uint8_t In4k[MESA_XART_BLOCK_SIZE])
+{
+    PMESA_J804_BACKEND B = (PMESA_J804_BACKEND)Ctx;
+    const mesa_j804_xart_window_t *w;
+    uint8_t *page = NULL, *oldb, *newb, *chk;
+    uint8_t oldHash[32], newHash[32];
+    char oldHex[65], newHex[65], line[256];
+    const char *stage = "gate";
+    LARGE_INTEGER off;
+    IO_STATUS_BLOCK iosb;
+    HANDLE h = NULL;
+    ULONGLONG lba;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    PUCHAR stageVa;
+    int rc = MESA_BIO_EIO;
+
+    if (B == NULL || B->XartWritesRequested == 0U || !B->XartNative || B->XartNativeDisabled ||
+        B->XartStore == NULL || !B->XartStore->writes_armed || B->ArenaWin.Va == NULL ||
+        B->XartDiskPath[0] == L'\0' || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return MESA_BIO_EIO;
+    w = &B->XartWindow;
+    if (BlockIndex >= w->blocks || BlockIndex >= B->Handoff.xart_gl_blocks)
+        return MESA_BIO_EINVAL;
+    lba = w->first_lba + BlockIndex;
+    if (lba < w->first_lba || lba < w->part_first_lba || lba > w->part_last_lba)
+        return MESA_BIO_EINVAL;
+
+    /* Three page-aligned 4 KiB buffers for unbuffered I/O. */
+    page = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 3U * PAGE_SIZE, MESA_J804_POOL_TAG);
+    if (page == NULL)
+        goto fail;
+    oldb = page;
+    newb = page + PAGE_SIZE;
+    chk = page + 2U * PAGE_SIZE;
+    RtlCopyMemory(newb, In4k, MESA_XART_BLOCK_SIZE);
+    off.QuadPart = (LONGLONG)(lba * 4096ULL);
+
+    stage = "open";
+    st = MesaJ804OpenDisk(B->XartDiskPath, TRUE, &h);
+    if (!NT_SUCCESS(st))
+        goto fail;
+    stage = "read-old";
+    st = ZwReadFile(h, NULL, NULL, NULL, &iosb, oldb, MESA_XART_BLOCK_SIZE, &off, NULL);
+    if (!NT_SUCCESS(st) || iosb.Information != MESA_XART_BLOCK_SIZE)
+        goto fail;
+    mesa_sha256_two(oldb, MESA_XART_BLOCK_SIZE, NULL, 0U, oldHash);
+    mesa_sha256_two(newb, MESA_XART_BLOCK_SIZE, NULL, 0U, newHash);
+    stage = "write";
+    st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, newb, MESA_XART_BLOCK_SIZE, &off, NULL);
+    if (!NT_SUCCESS(st) || iosb.Information != MESA_XART_BLOCK_SIZE)
+        goto fail;
+    stage = "flush";
+    st = ZwFlushBuffersFile(h, &iosb);
+    if (!NT_SUCCESS(st))
+        goto fail;
+    stage = "read-back";
+    st = ZwReadFile(h, NULL, NULL, NULL, &iosb, chk, MESA_XART_BLOCK_SIZE, &off, NULL);
+    if (!NT_SUCCESS(st) || iosb.Information != MESA_XART_BLOCK_SIZE)
+        goto fail;
+    stage = "compare";
+    if (RtlCompareMemory(chk, newb, MESA_XART_BLOCK_SIZE) != MESA_XART_BLOCK_SIZE) {
+        st = STATUS_DATA_ERROR;
+        goto fail;
+    }
+    ZwClose(h);
+    h = NULL;
+
+    /* The SSD has it: now EL2's copy, which the SEP reads next. */
+    stage = "el2-copy";
+    stageVa = (PUCHAR)B->ArenaWin.Va + MESA_J804_ARENA_XART_STAGE_OFF;
+    RtlCopyMemory(stageVa, newb, MESA_XART_BLOCK_SIZE);
+    KeMemoryBarrier();
+    if (!MesaJ804HvcCall(MESA_J804_HVC_OP_WRITE_BLOCK, (UINT64)BlockIndex,
+                         (UINT64)MESA_J804_ARENA_XART_STAGE_OFF, NULL, NULL)) {
+        mesa_secure_zero(stageVa, MESA_XART_BLOCK_SIZE);
+        st = STATUS_DEVICE_PROTOCOL_ERROR;
+        goto fail;
+    }
+    mesa_secure_zero(stageVa, MESA_XART_BLOCK_SIZE);
+
+    B->XartNativeWrites++;
+    MesaJ804Hex32(oldHash, oldHex);
+    MesaJ804Hex32(newHash, newHex);
+    (void)RtlStringCbPrintfA(line, sizeof(line),
+                             "j804: xart-write #%lu block=%u lba=%llu old=%s new=%s",
+                             B->XartNativeWrites, BlockIndex, (unsigned long long)lba,
+                             oldHex, newHex);
+    MesaJ804FileLog(B, line);
+    rc = MESA_BIO_OK;
+    goto out;
+
+fail:
+    if (h != NULL)
+        ZwClose(h);
+    h = NULL;
+    B->XartNativeDisabled = TRUE;
+    (void)RtlStringCbPrintfA(line, sizeof(line),
+                             "j804: xart-write FAILED block=%u lba=%llu stage=%s status=0x%08lx; "
+                             "xART writes off for this boot",
+                             BlockIndex, (unsigned long long)lba, stage, (ULONG)st);
+    MesaJ804FileLog(B, line);
+
+out:
+    if (page != NULL) {
+        mesa_secure_zero(page, 3U * PAGE_SIZE);
+        ExFreePoolWithTag(page, MESA_J804_POOL_TAG);
+    }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1617,11 +1898,34 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
     B->DiagHvcFlags = (uint32_t)hvcFlags;
 
     B->DiagSepStep = 2U;
+    /*
+     * Windows owns the SSD (EL2 published a native window): writes go through this driver's
+     * disk path, only inside the window, and only to the one disk whose GPT matches it.
+     */
+    B->XartNative = FALSE;
+    if (B->XartWritesRequested != 0U &&
+        (hvcFlags & MESA_J804_HVC_INFO_NATIVE_WINDOW) != 0ULL && B->XartWindowValid) {
+        if (NT_SUCCESS(MesaJ804XartFindDisk(B))) {
+            char line[160];
+            B->XartNative = TRUE;
+            (void)RtlStringCbPrintfA(line, sizeof(line),
+                                     "j804: xART native window %u blocks at LBA %llu on %ws",
+                                     B->XartWindow.blocks,
+                                     (unsigned long long)B->XartWindow.first_lba,
+                                     B->XartDiskPath);
+            MesaJ804FileLog(B, line);
+        } else {
+            MesaJ804FileLog(B, "j804: xART native window: no single disk matches its GPT; "
+                               "read-only");
+        }
+    }
+
     RtlZeroMemory(&io, sizeof(io));
     io.ctx                = B;
     io.read_block         = MesaJ804XartReadBlockCb;
-    io.write_block        = MesaJ804XartWriteBlockCb;
-    io.arm_writes         = MesaJ804XartArmWritesCb;
+    io.write_block        = B->XartNative ? MesaJ804XartNativeWriteBlockCb
+                                          : MesaJ804XartWriteBlockCb;
+    io.arm_writes         = B->XartNative ? MesaJ804XartNativeArmCb : MesaJ804XartArmWritesCb;
     io.load_owned_list    = MesaJ804LoadOwnedListCb;
     io.append_owned_entry = MesaJ804AppendOwnedEntryCb;
     io.save_previous      = MesaJ804KsSaveXartPrevious;
@@ -1629,7 +1933,8 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
     rc = mesa_xart_store_open(B->XartStore, &io,
                               (uint32_t)hvcBlocks,
                               (B->XartWritesRequested != 0U &&
-                               (hvcFlags & MESA_J804_HVC_INFO_WRITE_OK) != 0ULL) ? 1 : 0,
+                               ((hvcFlags & MESA_J804_HVC_INFO_WRITE_OK) != 0ULL ||
+                                B->XartNative)) ? 1 : 0,
                               (uint8_t)B->XartGuardLevel,
                               B->Handoff.win_os_uuid);
     if (rc != MESA_BIO_OK) {
@@ -3236,6 +3541,19 @@ MesaJ804ProbeAndMap(
         MmUnmapIoSpace(wins[3].Va, wins[3].Size);
         mesa_secure_zero(&Backend->Handoff, sizeof(Backend->Handoff));
         return STATUS_NOT_FOUND;
+    }
+
+    /* Native xART write window, when EL2 published one (Windows owns the SSD). */
+    Backend->XartWindowValid = FALSE;
+    RtlZeroMemory(&Backend->XartWindow, sizeof(Backend->XartWindow));
+    if ((Backend->Handoff.flags & MESA_J804_FLAG_XART_NATIVE_WINDOW) != 0U &&
+        (Backend->Handoff.flags & MESA_J804_FLAG_XART_FOUND) != 0U &&
+        wins[3].Size >= MESA_J804_XART_WINDOW_OFFSET + sizeof(mesa_j804_xart_window_t)) {
+        RtlCopyMemory(&Backend->XartWindow, (PUCHAR)wins[3].Va + MESA_J804_XART_WINDOW_OFFSET,
+                      sizeof(Backend->XartWindow));
+        Backend->XartWindowValid =
+            mesa_j804_validate_xart_window(&Backend->XartWindow,
+                                           Backend->Handoff.xart_gl_blocks) == MESA_BIO_OK;
     }
 
     /* Map MMIO Windows 0..2 as Device-nGnRnE (PAGE_NOCACHE) and Window 4

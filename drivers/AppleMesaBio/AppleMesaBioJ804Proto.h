@@ -33,6 +33,17 @@ extern "C" {
 #define MESA_J804_FLAG_DART_MAPPED      (1U << 3)
 #define MESA_J804_FLAG_XART_FOUND       (1U << 4)
 #define MESA_J804_FLAG_XART_WRITE_OK    (1U << 5)
+#define MESA_J804_FLAG_XART_NATIVE_WINDOW (1U << 6)
+
+/*
+ * Native xART write window (aura hv_sep_j804.c, struct j804_mesa_xart_window): published at
+ * this offset of the read-only handoff region when Windows' AppleNvme owns the SSD. The guest
+ * writes the .gl store itself through its disk stack, only inside this window; EL2 never
+ * writes the SSD and only keeps its copy coherent (WRITE_BLOCK after ARM_NATIVE_MAGIC).
+ */
+#define MESA_J804_XART_WINDOW_OFFSET    0xFC00U
+#define MESA_J804_XART_WINDOW_MAGIC     0x314E495754524158ULL /* "XARTWIN1" */
+#define MESA_J804_XART_WINDOW_VERSION   1U
 
 #define MESA_J804_HVC_CALL              0x4A38584152540000ULL /* "J8XART\0\0" */
 #define MESA_J804_HVC_ACK               0x4A3858414F4B0000ULL /* "J8XAOK\0\0" */
@@ -42,11 +53,13 @@ extern "C" {
 #define MESA_J804_HVC_OP_WRITE_BLOCK    2ULL
 #define MESA_J804_HVC_OP_ARM_WRITES     3ULL
 #define MESA_J804_HVC_ARM_MAGIC         0x57494E5841525431ULL /* "WINXART1" */
+#define MESA_J804_HVC_ARM_NATIVE_MAGIC  0x57494E5841525432ULL /* "WINXART2" */
 
 #define MESA_J804_HVC_INFO_DISCOVERED   (1ULL << 0)
 #define MESA_J804_HVC_INFO_WRITE_OK     (1ULL << 1)
 #define MESA_J804_HVC_INFO_WRITES_ARMED (1ULL << 2)
 #define MESA_J804_HVC_INFO_SHMEM_SENT   (1ULL << 3)
+#define MESA_J804_HVC_INFO_NATIVE_WINDOW (1ULL << 4)
 
 #define MESA_J804_EXPECTED_RES_COUNT    5U
 #define MESA_J804_MIN_ARENA_SIZE        0x400000ULL /* 4 MiB */
@@ -86,6 +99,20 @@ typedef struct mesa_j804_handoff {
     uint32_t dart_enable_after;
     uint32_t reserved;
 } mesa_j804_handoff_t;
+
+typedef struct mesa_j804_xart_window {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t block_size;     /* 4096: one xART block is one disk LBA */
+    uint64_t first_lba;      /* disk LBA of .gl block 0 */
+    uint32_t blocks;         /* 1536 */
+    uint32_t reserved0;
+    uint8_t  disk_guid[16];  /* GPT header DiskGUID of the SSD */
+    uint64_t disk_blocks;    /* namespace size in LBAs */
+    uint8_t  part_guid[16];  /* unique GUID of the iBoot System Container partition */
+    uint64_t part_first_lba; /* its GPT range; the window lies inside it */
+    uint64_t part_last_lba;
+} mesa_j804_xart_window_t;
 
 /* ------------------------------------------------------------------ */
 /* 4 MiB SEP DMA arena layout (16 KiB aligned slices)                  */
@@ -505,6 +532,8 @@ void     mesa_sha256_two(const uint8_t *a, size_t alen,
 
 /* Handoff & warm-attach shmem */
 int mesa_j804_validate_handoff(const mesa_j804_handoff_t *h, size_t region_size);
+/* The window is self-consistent and names exactly the handoff's .gl store. */
+int mesa_j804_validate_xart_window(const mesa_j804_xart_window_t *w, uint32_t gl_blocks);
 int mesa_j804_build_shmem(uint8_t *buf, size_t capacity,
                           const uint8_t *lpol, size_t lpol_len,
                           const uint8_t *ibot, size_t ibot_len);
