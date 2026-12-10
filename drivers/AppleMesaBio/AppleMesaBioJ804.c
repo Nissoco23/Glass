@@ -2115,7 +2115,7 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
 }
 
 static int
-MesaJ804BringupSensor(PMESA_J804_BACKEND B)
+MesaJ804BringupSensorOnce(PMESA_J804_BACKEND B)
 {
     static const ULONG kWakeDelays[4] = { 0U, 3U, 10U, 50U };
     mesa_j804_sensor_status_t st;
@@ -2490,6 +2490,27 @@ MesaJ804BringupSensor(PMESA_J804_BACKEND B)
     B->LastBringupMs = MesaJ804NowMs();
     MesaJ804LogMsg(B, "j804: Mesa V3 sensor calibrated and ready");
     return MESA_BIO_OK;
+}
+
+/*
+ * The enclave keeps a sensor registration across this device's restarts and driver updates
+ * within one boot, while SensorHeld lives in the device instance. A new instance then skips
+ * CLEAR_STATE and the enclave refuses SESSION_SHARE (step 25; seen on J813 after
+ * pnputil /restart-device). The first REGISTER_SENSOR sets SensorHeld, so a second bring-up
+ * clears the earlier registration first, as Linux registration::plan does for a held sensor.
+ */
+static int
+MesaJ804BringupSensor(PMESA_J804_BACKEND B)
+{
+    BOOLEAN heldBefore = B->SensorHeld;
+    int rc = MesaJ804BringupSensorOnce(B);
+
+    if (rc != MESA_BIO_OK && !heldBefore && B->SensorHeld && B->DiagSepStep == 25U) {
+        MesaJ804LogMsg(B, "j804: SESSION_SHARE refused after a fresh registration; clearing the "
+                          "enclave's earlier registration and bringing the sensor up again");
+        rc = MesaJ804BringupSensorOnce(B);
+    }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
