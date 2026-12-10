@@ -333,8 +333,12 @@ int mesa_j804_validate_xart_window(const mesa_j804_xart_window_t *w, uint32_t gl
         w->blocks != MESA_J804_EXPECTED_XART_BLOCKS || w->blocks != gl_blocks ||
         is_all_zero_16(w->disk_guid) || is_all_zero_16(w->part_guid))
         return MESA_BIO_EINVAL;
-    /* GPT: LBA 0..33 are the protective MBR and the primary table. */
-    if (w->part_first_lba < 34ULL || w->part_last_lba < w->part_first_lba ||
+    /*
+     * LBA 0 is the protective MBR and LBA 1 the GPT header. On this 4 KiB-sector SSD the
+     * partition array ends at LBA 5 and the iSC starts at LBA 6, so the 512-byte-sector "34" is
+     * no bound here.
+     */
+    if (w->part_first_lba < 2ULL || w->part_last_lba < w->part_first_lba ||
         w->part_last_lba >= w->disk_blocks ||
         w->first_lba < w->part_first_lba ||
         w->first_lba > w->part_last_lba - (uint64_t)(w->blocks - 1U))

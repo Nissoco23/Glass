@@ -1903,6 +1903,19 @@ MesaJ804AttachSep(PMESA_J804_BACKEND B)
      * disk path, only inside the window, and only to the one disk whose GPT matches it.
      */
     B->XartNative = FALSE;
+    if ((hvcFlags & MESA_J804_HVC_INFO_NATIVE_WINDOW) != 0ULL) {
+        char line[200];
+        (void)RtlStringCbPrintfA(line, sizeof(line),
+                                 "j804: xART native window offered: valid=%u writes=%u "
+                                 "first_lba=%llu blocks=%u part=%llu..%llu disk_blocks=%llu",
+                                 (unsigned)B->XartWindowValid, (unsigned)B->XartWritesRequested,
+                                 (unsigned long long)B->XartWindow.first_lba,
+                                 B->XartWindow.blocks,
+                                 (unsigned long long)B->XartWindow.part_first_lba,
+                                 (unsigned long long)B->XartWindow.part_last_lba,
+                                 (unsigned long long)B->XartWindow.disk_blocks);
+        MesaJ804FileLog(B, line);
+    }
     if (B->XartWritesRequested != 0U &&
         (hvcFlags & MESA_J804_HVC_INFO_NATIVE_WINDOW) != 0ULL && B->XartWindowValid) {
         if (NT_SUCCESS(MesaJ804XartFindDisk(B))) {
