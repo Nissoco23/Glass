@@ -17,7 +17,7 @@
  *   4. The ramp-down curve is wrong: limiting starts late, is not monotonic,
  *      rounds toward louder, or the thermal mute does not hold to T_SOFT.
  *   5. The level ceiling is not enforced: SpeakerMaxGainDb can go above
- *      -20 dB, a positive (sign-error) value opens it, or a measured voltage
+ *      0 dB, a positive (sign-error) value opens it, or a measured voltage
  *      above it is tolerated.
  *   6. The gate opens before arming, without authorisation, or after a trip.
  *   7. Blind sense (all zeros while the render plays) is not caught.
@@ -361,14 +361,14 @@ static void test_ceiling(void)
 
     assert(ntasi_j813sp_clamp_ceiling_db(0, false, &invalid) == -30 && !invalid);
     assert(ntasi_j813sp_clamp_ceiling_db(-45, true, &invalid) == -45 && !invalid);
-    assert(ntasi_j813sp_clamp_ceiling_db(-10, true, &invalid) == -20 && !invalid);
-    assert(ntasi_j813sp_clamp_ceiling_db(0, true, &invalid) == -20 && !invalid);
+    assert(ntasi_j813sp_clamp_ceiling_db(-10, true, &invalid) == -10 && !invalid);
+    assert(ntasi_j813sp_clamp_ceiling_db(0, true, &invalid) == 0 && !invalid);
     assert(ntasi_j813sp_clamp_ceiling_db(-90, true, &invalid) == -60 && !invalid);
     /* "30" meant -30 (or nonsense): never louder, flagged. */
     assert(ntasi_j813sp_clamp_ceiling_db(30, true, &invalid) == -30 && invalid);
     assert(ntasi_j813sp_clamp_ceiling_db(INT32_MAX, true, &invalid) == -30 && invalid);
 
-    /* Nominal DVC is exactly the ceiling: -30 dB = 60 steps; -20 dB = 40. */
+    /* Nominal DVC is exactly the ceiling: -30 dB = 60 steps; -3 dB = 6; 0 dB = 0. */
     now = make_armed(&sp, true, -30);
     for (k = 0u; k < 4u; k++)
         assert(ntasi_j813sp_dvc(&sp, k, now) == 60u);
@@ -377,7 +377,10 @@ static void test_ceiling(void)
     assert(sp.ceiling_db == -30 && sp.ceiling_request_invalid);
     now = make_armed(&sp, true, -3);
     for (k = 0u; k < 4u; k++)
-        assert(ntasi_j813sp_dvc(&sp, k, now) == 40u);
+        assert(ntasi_j813sp_dvc(&sp, k, now) == 6u);
+    now = make_armed(&sp, true, 0);
+    for (k = 0u; k < 4u; k++)
+        assert(ntasi_j813sp_dvc(&sp, k, now) == 0u);
 
     /* A measured voltage above the ceiling trips at once (one period). */
     {

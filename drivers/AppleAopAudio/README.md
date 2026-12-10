@@ -51,7 +51,7 @@ protected by `AppleAopT8142SpkProt`: a voice-coil thermal model (every bank
 on every lane, hottest governs) driven by the amps' V/I sense, a
 75 ms stale-sense watchdog, |Z|/R/power/voltage plausibility checks, a
 render-versus-sense cross-check, amp fault and die-temperature trips, and a
-hard level ceiling (`SpeakerMaxGainDb`, default -30 dB, never above -20 dB).
+hard level ceiling (`SpeakerMaxGainDb`, default -30 dB, never above 0 dB).
 `SpeakerAudible` is 0 by default, which keeps the amps in MUTE while the model
 runs and reports in the V3 block of `AppleAopT8152StatusV1`.
 

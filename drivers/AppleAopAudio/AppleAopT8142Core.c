@@ -231,6 +231,11 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
     return ntasi_t8152_build_amp_init_script_ex(&opts, &p, out, capacity, out_count);
 }
 
+uint8_t ntasi_t8142_clamp_dvc(unsigned int requested)
+{
+    return (uint8_t)(requested > NTASI_TAS2764_DVC_CHIP_MAX ? NTASI_TAS2764_DVC_CHIP_MAX : requested);
+}
+
 bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop_valid)
 {
     /* Exactly 1: a stray nonzero DWORD (0xFFFFFFFF, a typo) is not consent. */

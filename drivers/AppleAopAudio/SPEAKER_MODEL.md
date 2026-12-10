@@ -25,7 +25,7 @@ is stricter than the record: limiting starts 20 C under the lowest soft limit
 (never above 100 C), the lane group mutes 10 C under it (never above 110 C),
 a latched trip fires 5 C under it (never above 115 C), every bank runs on
 every lane with the hottest governing, and the `SpeakerMaxGainDb` ceiling
-(default -30 dB, never above -20 dB) stays in force.
+(default -30 dB, never above 0 dB) stays in force.
 
 ## Making the record
 

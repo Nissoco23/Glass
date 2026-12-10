@@ -83,7 +83,8 @@ const uint64_t ntasi_j813sp_half_db_energy[NTASI_J813SP_DB_TABLE_STEPS] = {
 };
 
 #define J813SP_DVC_MUTE   0xC8u /* NTASI_TAS2764_DVC_LOCKED */
-#define J813SP_DVC_FLOOR  40u   /* NTASI_TAS2764_DVC_FLOOR, -20 dB */
+/* The loudest DVC the ceiling can ever allow (0.5 dB steps). */
+#define J813SP_DVC_FLOOR  ((uint32_t)(-NTASI_J813SP_CEILING_MAX_DB * 2))
 #define J813SP_LTCH0_FAULT_MASK 0xF7u /* bit 3 is "limiter active" */
 #define J813SP_DIE_TRIP_C 100
 

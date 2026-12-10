@@ -2415,8 +2415,10 @@ static ULONG T8152ReadSpeakerAudibleRegistry(WDFDEVICE Device)
 /*
  * SpeakerMaxGainDb (J813): the hard level ceiling in dB re amp full scale, a
  * REG_DWORD read as SIGNED (-30 = 0xFFFFFFE2). Service Parameters first, then
- * Device Parameters. AppleAopT8142SpkProt clamps it to [-60, -20] and treats
- * a positive value as invalid (default -30), so no value here can open it.
+ * Device Parameters. AppleAopT8142SpkProt clamps it to [-60, 0] and treats
+ * a positive value as invalid (default -30, also when absent). The thermal
+ * model stays in charge under any ceiling: no valid model keeps the speakers
+ * muted, and trips, die temperature, the lease and the watchdog are unchanged.
  */
 /*
  * SpeakerProtectionModel (J813): the speaker thermal model record that
@@ -2838,7 +2840,8 @@ static NTSTATUS T8152AmpsEnterActive(PNTASI_AOP_T8152_STATE State)
         WdfSpinLockAcquire(State->DmaLock);
         wantDvc = T8152SpkDvcLocked(State, i, T8152Now100ns());
         WdfSpinLockRelease(State->DmaLock);
-        wantDvc = ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
+        wantDvc = T8152IsJ813(State) ? ntasi_t8142_clamp_dvc(wantDvc)
+                                     : ntasi_t8152_clamp_dvc(wantDvc, State->Handoff.dvc_floor);
 
         if (ntasi_tas2764_build_output_enable_script(wantDvc, script,
                                                      RTL_NUMBER_OF(script), &count) !=
@@ -3228,7 +3231,8 @@ static VOID T8152EvtWatchdogTimer(WDFTIMER Timer)
                     WdfSpinLockAcquire(st->DmaLock);
                     wantDvc = T8152SpkDvcLocked(st, i, T8152Now100ns());
                     WdfSpinLockRelease(st->DmaLock);
-                    wantDvc = ntasi_t8152_clamp_dvc(wantDvc, st->Handoff.dvc_floor);
+                    wantDvc = T8152IsJ813(st) ? ntasi_t8142_clamp_dvc(wantDvc)
+                                              : ntasi_t8152_clamp_dvc(wantDvc, st->Handoff.dvc_floor);
 
                     if (wantDvc != st->AmpDvcCurrent[i]) {
                         NTSTATUS wStatus = T8152AmpWriteReg(st,

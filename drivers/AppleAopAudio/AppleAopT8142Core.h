@@ -226,6 +226,14 @@ int ntasi_t8142_build_amp_init_script(const struct ntasi_t8142_amp_init_params *
  */
 bool ntasi_t8142_speaker_output_permitted(uint32_t speaker_audible_reg, bool bop_valid);
 
+/*
+ * J813 amp DVC clamp: [0, NTASI_TAS2764_DVC_CHIP_MAX]. On J813 the loudest
+ * level is AppleAopT8142SpkProt's job (the SpeakerMaxGainDb ceiling, at most
+ * 0 dB, under the thermal model), so neither the TAS2764 -20 dB floor nor the
+ * handoff's generic dvc_floor applies here.
+ */
+uint8_t ntasi_t8142_clamp_dvc(unsigned int requested);
+
 /* Host stereo PCM (16/24/32-bit) -> 4 x s32 slots L, R, L, R. */
 void ntasi_t8142_convert_to_spkr_frames(const uint8_t *src, int32_t *dst_4ch_s32,
                                         size_t frames, uint32_t src_bits);

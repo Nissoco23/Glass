@@ -40,7 +40,7 @@
  *   - heating integrates with forward Euler (>= exact), cooling with
  *     backward Euler (<= exact), on a 32-frame (0.67 ms) substep;
  *   - a hard level ceiling (SpeakerMaxGainDb, default -30 dB, never above
- *     -20 dB re amp full scale) sits under all of it.
+ *     0 dB re amp full scale) sits under all of it.
  * The record's full-scale voltage must agree within 1 dB with the amps'
  * programmed analog gain (TAS2764 gain law, +11 dBV + 0.5 dB per step); the
  * driver then uses the value from the gain law.
@@ -80,7 +80,7 @@
 
 /* Hard level ceiling, dB re amp digital full scale (registry SpeakerMaxGainDb). */
 #define NTASI_J813SP_CEILING_DEFAULT_DB   (-30)
-#define NTASI_J813SP_CEILING_MAX_DB       (-20) /* == NTASI_TAS2764_DVC_FLOOR */
+#define NTASI_J813SP_CEILING_MAX_DB       0     /* DVC 0: the amps' own full scale */
 #define NTASI_J813SP_CEILING_MIN_DB       (-60)
 #define NTASI_J813SP_CEILING_ABSENT       0x7FFFFFFF
 

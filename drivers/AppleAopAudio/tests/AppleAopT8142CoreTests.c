@@ -288,6 +288,10 @@ static void test_j813_amps(void)
     assert(!ntasi_t8142_speaker_output_permitted(0u, true));
     assert(ntasi_t8142_speaker_output_permitted(1u, true));
     assert(!ntasi_t8142_speaker_output_permitted(1u, false));
+    /* J813 DVC: the protection module's ceiling is the only floor (0 dB at most). */
+    assert(ntasi_t8142_clamp_dvc(0u) == 0u);
+    assert(ntasi_t8142_clamp_dvc(40u) == 40u);
+    assert(ntasi_t8142_clamp_dvc(500u) == NTASI_TAS2764_DVC_CHIP_MAX);
     assert(!ntasi_t8142_speaker_output_permitted(2u, true));
     assert(!ntasi_t8142_speaker_output_permitted(0xFFFFFFFFu, true));
 }

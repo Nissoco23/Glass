@@ -137,8 +137,9 @@ KmdfService = AppleAopAudio, AppleAopAudio_Wdf
 ;                     speaker data by tools/extract-j813-speaker-model.py
 ;                     (see drivers/AppleAopAudio/SPEAKER_MODEL.md).
 ;   SpeakerMaxGainDb  REG_DWORD read as SIGNED dB re amp full scale.
-;                     Absent = -30. Clamped in code to [-60, -20]; a positive
-;                     value is ignored (-30). Set it with PowerShell, e.g.
+;                     Absent = -30. Clamped in code to [-60, 0] (0 = the
+;                     amps' full scale, still under the thermal model); a
+;                     positive value is ignored (-30). Set it with PowerShell, e.g.
 ;                     New-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\
 ;                     Services\AppleAopAudio\Parameters -Name SpeakerMaxGainDb
 ;                     -PropertyType DWord -Value -40
@@ -181,5 +182,5 @@ ProviderName = "Aurora Silicon"
 ManufacturerName = "Aurora Silicon"
 DiskName = "Aurora Silicon Apple AOP audio driver"
 AppleAopAudio.DeviceDesc = "Apple Internal Microphone Array (AOP)"
-AppleAopAudio.J813.DeviceDesc = "Apple Audio (AOP: microphones, headphone jack, protected speakers)"
+AppleAopAudio.J813.DeviceDesc = "Apple High Definition Audio"
 AppleAopAudio.ServiceDesc = "Apple AOP microphone array capture driver"

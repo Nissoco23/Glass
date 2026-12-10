@@ -464,7 +464,7 @@ typedef struct _NTASI_AOP_T8152_STATUS_REPORT {
     ULONG     SpkProtMuteReasons;    /* NTASI_J813SP_MUTE_*; 0 = audible */
     ULONG     SpkProtTripMask;       /* NTASI_J813SP_TRIP_*, latched */
     ULONG     SpkProtTripSpeaker;    /* lane, 0xFFFFFFFF = none */
-    LONG      SpkProtCeilingMdb;     /* hard ceiling in force (-20000 at most) */
+    LONG      SpkProtCeilingMdb;     /* hard ceiling in force (0 at most) */
     LONG      SpkProtCeilingRequestedDb; /* SpeakerMaxGainDb; 0x7FFFFFFF = absent */
     ULONG     SpkProtSenseAgeMs;     /* since the last sense period; 0xFFFFFFFF never */
     ULONG     SpkProtStaleLimitMs;
