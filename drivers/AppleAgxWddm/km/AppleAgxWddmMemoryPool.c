@@ -3581,6 +3581,12 @@ static NTSTATUS AgxwMemoryRetireShadowBindingLocked(
     }
     AgxwMemoryShadowBackingRelease(backing);
     (VOID)InterlockedDecrement(&Adapter->AllocationShadowBoundPages);
+    if (!AgxwAllocationOwnsCanonicalBacking(Allocation)) {
+        uint32_t sb = Allocation->ShadowBucketVmId < AGXW_VM_CONTEXT_COUNT
+            ? Allocation->ShadowBucketVmId : 0u;
+        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowBoundPages);
+        (VOID)InterlockedDecrement(&Adapter->AllocationNonPrimaryShadowPagesByVm[sb]);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3678,14 +3684,16 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
         }
         /* A replay of the same valid UPDATE is an idempotent metadata hit.
          * Submit-time range synchronization refreshes CPU-owned contents. */
-        if ((DriverProtection & AGXW_VAPROT_USC) != 0u &&
+        if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+             Source[0].read_only != 0u) &&
             page->cpu_authoritative == 0u &&
             ntasi_agx_bo_shadow_mark_cpu_authoritative(page) !=
                 NTASI_AGX_BO_BACKING_OK) {
             (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 181);
             return STATUS_INVALID_DEVICE_STATE;
         }
-        if ((DriverProtection & AGXW_VAPROT_USC) == 0u) {
+        if ((DriverProtection & AGXW_VAPROT_USC) == 0u &&
+            Source[0].read_only == 0u) {
             page->cpu_authoritative = 0u;
         }
         *EncodedPte = encoded;
@@ -3799,7 +3807,8 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
         (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 175);
         return STATUS_DATATYPE_MISALIGNMENT;
     }
-    if ((DriverProtection & AGXW_VAPROT_USC) != 0u &&
+    if (((DriverProtection & AGXW_VAPROT_USC) != 0u ||
+         Source[0].read_only != 0u) &&
         next_page.cpu_authoritative == 0u &&
         ntasi_agx_bo_shadow_mark_cpu_authoritative(&next_page) !=
             NTASI_AGX_BO_BACKING_OK) {
@@ -3828,6 +3837,19 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
     *page = next_page;
     if (!was_bound) {
         (VOID)InterlockedIncrement(&Adapter->AllocationShadowBoundPages);
+        if (!AgxwAllocationOwnsCanonicalBacking(Allocation)) {
+            if (!Allocation->ShadowBucketLatched) {
+                Allocation->ShadowBucketVmId =
+                    (Allocation->Plan.shareable == 0u && Allocation->OwnerVmId > 0u &&
+                     Allocation->OwnerVmId < AGXW_VM_CONTEXT_COUNT)
+                        ? Allocation->OwnerVmId
+                        : 0u;
+                Allocation->ShadowBucketLatched = TRUE;
+            }
+            (VOID)InterlockedIncrement(&Adapter->AllocationNonPrimaryShadowBoundPages);
+            (VOID)InterlockedIncrement(
+                &Adapter->AllocationNonPrimaryShadowPagesByVm[Allocation->ShadowBucketVmId]);
+        }
     }
     *EncodedPte = encoded;
     return STATUS_SUCCESS;

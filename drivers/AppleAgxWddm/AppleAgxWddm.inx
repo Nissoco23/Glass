@@ -1,8 +1,11 @@
 ; SPDX-License-Identifier: MIT
 ;
-; AppleAgxWddm -- WDDM render miniport for the Apple AGX GPU (G14S / T6020).
+; AppleAgxWddm -- WDDM render miniport for the Apple AGX GPU
+; (G14S / T6020, plus the G13S / T6000 profile selected from live SGX ID).
 ;
-; STATUS: the NTAS0024 path is live-tested on J414s. This package is the sole
+; STATUS: the NTAS0024 path is live-tested on J414s. The T6000 profile boots
+; the G13/V13.5 initdata graph and publishes G13 GET_PARAMS, but user contexts
+; are refused until the G13 WorkCommand layouts exist. This package is the sole
 ; production AGX owner; AppleAgxGpu contributes shared source cores but never
 ; binds concurrently.
 ;
@@ -3723,7 +3726,7 @@ HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,
 ProviderString                = "Aurora Silicon"
 StdMfg                        = "Aurora Silicon"
 DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc       = "Apple M2 Pro GPU"
+AppleAgxWddm.DeviceDesc       = "Apple M1 Pro / M2 Pro GPU"
 AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max display and GPU"
 AppleAgxWddm.T8142DeviceDesc  = "Apple M5 display and GPU"
 AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
