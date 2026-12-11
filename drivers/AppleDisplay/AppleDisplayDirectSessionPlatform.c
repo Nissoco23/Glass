@@ -1816,9 +1816,9 @@ NTSTATUS AppleDisplayDirectCursorSetPosition(
 }
 
 NTSTATUS AppleDisplayDirectCursorSetShape(
-    _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
+    _In_ const VOID *Pixels,
     _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
-    _In_ ULONG XHot, _In_ ULONG YHot)
+    _In_ ULONG XHot, _In_ ULONG YHot, _In_ ULONG Flags)
 {
     PDIRECT_SESSION_RUN Run = (PDIRECT_SESSION_RUN)InterlockedCompareExchangePointer(
         (PVOID volatile *)&J813sOwner, NULL, NULL);
@@ -1853,9 +1853,21 @@ NTSTATUS AppleDisplayDirectCursorSetShape(
     KeReleaseSpinLock(&Cur->Lock, OldIrql);
 
     __try {
-        CoreStatus = asi_disp_cursor_copy_argb(
-            Pixels, Width, Height, Pitch, XHot, YHot,
-            ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        /* As AppleDisplaySetPointerShape's own path: a monochrome cursor (the
+         * text I-beam) is AND/XOR masks and a masked-color one keeps an AND
+         * mask, neither of them ARGB; copied as ARGB they showed as a box. */
+        if (Flags == 0x1u)
+            CoreStatus = asi_disp_cursor_copy_monochrome(
+                Pixels, Width, Height, Pitch, XHot, YHot,
+                ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        else if (Flags == 0x4u)
+            CoreStatus = asi_disp_cursor_copy_masked_color(
+                Pixels, Width, Height, Pitch, XHot, YHot,
+                ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
+        else
+            CoreStatus = asi_disp_cursor_copy_argb(
+                Pixels, Width, Height, Pitch, XHot, YHot,
+                ShadowAddr, ASI_DISP_CURSOR_BUFFER_SIZE, &NewShape);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Status = GetExceptionCode();
         ExReleasePushLockExclusive(&Cur->ShapeLock);

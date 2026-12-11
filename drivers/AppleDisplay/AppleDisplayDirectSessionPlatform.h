@@ -199,10 +199,12 @@ VOID AppleDisplayDirectDpcRoutine(VOID);
 BOOLEAN AppleDisplayDirectCursorReady(VOID);
 NTSTATUS AppleDisplayDirectCursorSetPosition(
     _In_ INT X, _In_ INT Y, _In_ BOOLEAN Visible, _In_ BOOLEAN UpdatePosition);
+/* Flags: the DXGK_POINTERFLAGS value, 0x1 monochrome (AND/XOR masks, 2 x
+ * Height rows), 0x2 32-bpp ARGB, 0x4 masked color. */
 NTSTATUS AppleDisplayDirectCursorSetShape(
-    _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
+    _In_ const VOID *Pixels,
     _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
-    _In_ ULONG XHot, _In_ ULONG YHot);
+    _In_ ULONG XHot, _In_ ULONG YHot, _In_ ULONG Flags);
 VOID AppleDisplayDirectCursorSetSourceVisible(_In_ BOOLEAN Visible);
 
 #endif
