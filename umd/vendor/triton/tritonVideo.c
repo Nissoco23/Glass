@@ -429,6 +429,23 @@ HRESULT APIENTRY tritonRetrieveSubObject(
     if (!params || !outputParams)
         return E_INVALIDARG;
 
+    /* No video device yet: the processor DDIs are zero-capability stubs and
+     * VideoProcessorBlt and the stream/output setters are not filled at all.
+     * Handing those out made CreateVideoProcessor fail after an app (Edge's
+     * DirectComposition presenter) had already chosen the video path, which
+     * crashed its GPU process three times and dropped it to WARP. Refusing
+     * the sub-object tells the runtime there is no ID3D11VideoDevice, so
+     * apps take their shader paths instead. */
+    if (subDeviceId == D3D11_1DDI_VIDEO_FUNCTIONS
+#if D3D11DDI_MINOR_HEADER_VERSION >= 5
+        || subDeviceId == D3DWDDM2_0DDI_VIDEO_FUNCTIONS
+#endif
+#if D3D11DDI_MINOR_HEADER_VERSION >= 10
+        || subDeviceId == D3DWDDM2_1DDI_VIDEO_FUNCTIONS
+#endif
+    )
+        return E_NOINTERFACE;
+
     switch (subDeviceId) {
     case D3D11_1DDI_VIDEO_FUNCTIONS: {
         D3D11_1DDI_VIDEO_INPUT *input;
