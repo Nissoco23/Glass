@@ -160,7 +160,7 @@ int agxw_g17_translate_compute(const uint8_t *payload, size_t bytes,
 #define AGXW_G17_COMPUTE_REGISTER_MAX_COUNT 42u
 #define AGXW_G17_COMPUTE_REGISTER_BYTES (12u * AGXW_G17_COMPUTE_REGISTER_COUNT)
 #define AGXW_G17_COMPUTE_DESCRIPTOR_BYTES 0x1000u
-#define AGXW_G17_COMPUTE_MAX_INFLIGHT 8u
+#define AGXW_G17_COMPUTE_MAX_INFLIGHT 16u
 
 /* M5ComputeError */
 enum agxw_g17_compute_status

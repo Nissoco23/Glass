@@ -24,7 +24,10 @@
 #define COMPUTE_KICK_STRIDE 0x80u
 #define COMPUTE_TIMESTAMPS_OFF 0x100u
 
-_Static_assert(AGXW_G17_COMPUTE_MAX_INFLIGHT == 8u, "compute pipeline depth");
+/* A power of two (slot masks) and at most the job core's 16-entry in-flight window. */
+_Static_assert((AGXW_G17_COMPUTE_MAX_INFLIGHT & (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u)) == 0u &&
+                   AGXW_G17_COMPUTE_MAX_INFLIGHT <= 16u,
+               "compute pipeline depth");
 _Static_assert(0x4000u + AGXW_G17_COMPUTE_MAX_INFLIGHT * COMPUTE_SCHED_STRIDE <= 0x8000u,
                "compute schedulers must not overlap ZERO page");
 _Static_assert(AGXW_G17_COMPUTE_SIGNALS + AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES <=
