@@ -1821,6 +1821,8 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     if (!Unified || adapter->J813FirstDrawLift)
         AgxwG17SessionStartPrewarm(adapter);
     AgxwPublishHardwareInformation(adapter);
+    if (Unified)
+        AgxwBootStartStarted(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
     *NumberOfChildren = Unified ? displayChildren : 0;
     return STATUS_SUCCESS;
@@ -1864,7 +1866,11 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      */
     if (AgxwReadStartMode(adapter->PhysicalDeviceObject) == AGXW_START_MODE_FULL) {
         BOOLEAN unified = FALSE;
-        NTSTATUS unifiedStatus = AgxwUnifiedPreflight(adapter, DxgkInterface, &unified);
+        NTSTATUS unifiedStatus;
+        /* AgxwBootStart: the first start of a boot arms itself, guarded
+         * (FAILURE-MODES-boot-start.md); the preflight then reads the arms. */
+        AgxwBootStartPrepare(adapter);
+        unifiedStatus = AgxwUnifiedPreflight(adapter, DxgkInterface, &unified);
         if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;
         if (unified) return AgxwG17BackendStart(adapter, DxgkStartInfo, DxgkInterface,
             NumberOfVideoPresentSources, NumberOfChildren, TRUE);
@@ -4665,6 +4671,10 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
      * kept failure must not reach the fail-stop quiesce or its bugcheck). */
     if (adapter != NULL && adapter->J813UnifiedKept)
         return STATUS_SUCCESS;
+    /* A shutdown of a started adapter settles a boot-time start (B7). */
+    if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID &&
+        DevicePowerState != PowerDeviceD0)
+        AgxwBootStartShutdown(ActionType);
     /* A lower adapter D-state is different from the embedded display child's
      * panel power policy: firmware must not be left able to DMA while the
      * platform gates GPX/AFR/GFX. Until retained-state wake is implemented,

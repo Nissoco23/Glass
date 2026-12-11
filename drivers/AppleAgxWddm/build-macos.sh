@@ -152,6 +152,7 @@ sources=(
     "$driver_dir/km/AppleAgxWddmFirmware.c"
     "$driver_dir/km/AppleAgxWddmUnifiedGpu.c"
     "$driver_dir/km/AppleAgxWddmUnified.c"
+    "$driver_dir/km/AppleAgxWddmBootStart.c"
     "$driver_dir/core/agxw_unified_resources.c"
     "$driver_dir/core/agxw_unified_admission.c"
     "$driver_dir/core/agxw_unified_noprod.c"

@@ -5120,6 +5120,10 @@ BOOLEAN AgxwDisplayScanoutIsLiveForAllocation(
 BOOLEAN AgxwClaimUptimeMarkerNamed(_In_ PCWSTR KeyPath);
 BOOLEAN AgxwClaimUptimeStartMarker(VOID);
 BOOLEAN AgxwClaimStartDeviceMarker(VOID);
+/* Boot-time start of the unified adapter (km/AppleAgxWddmBootStart.c). */
+VOID AgxwBootStartPrepare(PAGXW_ADAPTER Adapter);
+VOID AgxwBootStartStarted(PAGXW_ADAPTER Adapter);
+VOID AgxwBootStartShutdown(POWER_ACTION Action);
 /* J813: polled G17 two-processor firmware startup (AppleAgxWddmUnifiedGpu.c). */
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
