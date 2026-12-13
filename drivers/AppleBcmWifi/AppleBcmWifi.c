@@ -473,6 +473,10 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         (uint64_t)Context->Bar2Physical.QuadPart;
     Context->StartTelemetry.bar0_length = Context->Bar0Length;
     Context->StartTelemetry.bar2_length = Context->Bar2Length;
+    /* v76: BAR accesses the gate refused after D0Exit. Interlocked on the
+     * context because the refusal can happen at DISPATCH_LEVEL. */
+    Context->StartTelemetry.hw_gate_refusals =
+        (uint32_t)ReadAcquire(&Context->HwBarGateRefusals);
     Context->StartTelemetry.chip_id = Context->ChipCommonId;
     Context->StartTelemetry.window_readback_mismatches =
         (uint32_t)Context->Hardware.WindowReadbackMismatches;
@@ -1858,6 +1862,13 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
      */
     callbacks.EvtDeviceD0EntryPostInterruptsEnabled =
         AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
+    /*
+     * The last callback in which the function is guaranteed to decode its
+     * BARs (0.149.0.0). Without it the poll timer, WDI command waits and the
+     * release quiesce all ran on into D3hot, where a BAR read is a guest-
+     * killing external abort -- MEASURED three times on the J514s, once at
+     * Start -> Shut down. See AppleBcmWifiEvtD0Exit.
+     */
     callbacks.EvtDeviceD0Exit = AppleBcmWifiEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
@@ -1872,6 +1883,7 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
     context = AppleBcmWifiGetContext(device);
     RtlZeroMemory(context, sizeof(*context));
+    ExInitializeRundownProtection(&context->HwRundown);
     context->Device = device;
     context->SyntheticDevice = AppleBcmWifiIsSyntheticTransport(device);
     AppleBcmWifiInitTelemetry(context);
@@ -1973,6 +1985,17 @@ AppleBcmWifiEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     context->StartTelemetry.prepare_hardware_count++;
     context->StartTelemetry.start_generation =
         AppleBcmWifiBumpStartGeneration();
+    /*
+     * A start powers the function up before this callback runs, so the BAR
+     * gate a previous D0Exit closed reopens here -- the attach path below
+     * touches BAR0 long before D0Entry. The per-start quiesce record starts
+     * empty: ReleaseHardware must not mistake the LAST start's D0Exit
+     * receipt for this one's.
+     */
+    if (AppleBcmWifiHwReopenBarGate(context))
+        context->StartTelemetry.d0_gate_reopen_count++;
+    context->QuiesceSiteThisStart = 0;
+    context->FirmwareStoppedByD0Exit = FALSE;
     context->StartTelemetry.teardown_stage =
         (uint32_t)APPLE_BCM_WIFI_TEARDOWN_NONE;
     context->StartTelemetry.teardown_flags = 0;
@@ -2425,11 +2448,29 @@ AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
     NTSTATUS status;
 
+    /*
+     * The function is in D0 again: reopen the BAR gate a previous D0Exit
+     * closed, BEFORE any early return, so every path out of here leaves the
+     * gate matching the power state.
+     */
+    if (AppleBcmWifiHwReopenBarGate(context))
+        context->StartTelemetry.d0_gate_reopen_count++;
+
     if (context->SyntheticDevice)
         return STATUS_SUCCESS;
     if (!context->InterruptPhaseEligible)
         return STATUS_SUCCESS;
     if (context->InterruptPhaseComplete) {
+        if (context->FirmwareStoppedByD0Exit) {
+            /* D0Exit quiesced the firmware on the way down (sleep,
+             * hibernate, Fast Startup); D0EntryPostInterruptsEnabled asks
+             * for a restart. Nothing to do to the device here. */
+            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
+                     "D0 re-entry after a sleep/hibernate D0Exit: the "
+                     "firmware was quiesced on the way down; a device restart "
+                     "will be requested\n");
+            return STATUS_SUCCESS;
+        }
         WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
                  "D0 re-entry without ReleaseHardware: preserving the live "
                  "firmware instead of repeating the non-idempotent attach "
@@ -2461,6 +2502,17 @@ AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     if (!NT_SUCCESS(status)) {
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
                  "native attach reset in D0Entry failed (0x%08lx)\n", status);
+        /*
+         * A failed D0Entry gets no D0Exit, and the function is powered down
+         * before ReleaseHardware. This is the last moment it decodes: stop
+         * and quiesce in place, then close the gate (0.149.0.0).
+         */
+        AppleBcmWifiHwStop(context);
+        AppleBcmWifiHwQuiesceForRelease(
+            context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_ENTRY_FAILED);
+        AppleBcmWifiHwCloseBarGate(context);
+        AppleBcmWifiPublishTelemetry(context, TRUE,
+                                     APPLE_BCM_WIFI_PUBLISH_SITE_D0_ENTRY_ATTACH);
         return status;
     }
 
@@ -2909,6 +2961,24 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
         return STATUS_SUCCESS;
     }
     if (context->InterruptPhaseComplete) {
+        if (context->FirmwareStoppedByD0Exit) {
+            /*
+             * Back from a sleep or hibernate (a Fast Startup boot is one).
+             * D0Exit stopped the rings and reset function 0 on the way down,
+             * and the function lost power or was reset since, so the
+             * firmware this start booted is gone. The interrupt phase is not
+             * idempotent and cannot be re-run in place; a restart takes the
+             * device through ReleaseHardware -> PrepareHardware -> a fresh
+             * attach, which is the path a devnode restart exercises on every
+             * bench cycle. Until then every command refuses cleanly
+             * (FirmwareRunning is FALSE) and nothing reads TCM.
+             */
+            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
+                     "D0 re-entry after a sleep/hibernate D0Exit: requesting "
+                     "a device restart to boot the firmware again\n");
+            WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+            return STATUS_SUCCESS;
+        }
         /*
          * A D0 exit/entry cycle without an intervening ReleaseHardware. The
          * firmware is already resident and the rings are already live, so
@@ -2919,6 +2989,10 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                 "D0 re-entry without ReleaseHardware: the interrupt-dependent "
                 "phase has already run and is not idempotent, so it is being "
                 "skipped. This driver does not support D3 for this device\n");
+        /* D0Exit stopped the poll timer without stopping the firmware (the
+         * hibernation-path target): resume polling the live rings. */
+        if (context->Hardware.FirmwareRunning)
+            AppleBcmWifiStartPollTimer(context);
         return STATUS_SUCCESS;
     }
 
@@ -2931,7 +3005,18 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
 
     if (!NT_SUCCESS(status)) {
         AppleBcmWifiStopPollTimer(context);
+        /*
+         * Quiesce in place while the function still decodes (0.149.0.0):
+         * whether or not the framework runs D0Exit after this failure, it
+         * powers the function down before ReleaseHardware. The drain comes
+         * first so no WDI command is mid-wait when the rings stop; the gate
+         * then closes, and a D0Exit that does follow plans no device access.
+         */
+        AppleBcmWifiHwDrainAccessors(context);
         AppleBcmWifiHwStop(context);
+        AppleBcmWifiHwQuiesceForRelease(
+            context, APPLE_BCM_WIFI_QUIESCE_SITE_D0_POST_FAILED);
+        AppleBcmWifiHwCloseBarGate(context);
         context->StartTelemetry.terminal_status = (int32_t)status;
         AppleBcmWifiPublishTelemetry(context, TRUE,
                                      APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_FAILED);
@@ -2943,23 +3028,110 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
     return STATUS_SUCCESS;
 }
 
+/*
+ * The portable plan is written against these values; a WDK whose enum moved
+ * would silently turn "D3Final" into something else.
+ */
+C_ASSERT(WdfPowerDeviceInvalid == APPLE_BCM_WIFI_WDF_POWER_DEVICE_INVALID);
+C_ASSERT(WdfPowerDeviceD0 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D0);
+C_ASSERT(WdfPowerDeviceD1 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D1);
+C_ASSERT(WdfPowerDeviceD2 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D2);
+C_ASSERT(WdfPowerDeviceD3 == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3);
+C_ASSERT(WdfPowerDeviceD3Final == APPLE_BCM_WIFI_WDF_POWER_DEVICE_D3_FINAL);
+C_ASSERT(WdfPowerDevicePrepareForHibernation ==
+         APPLE_BCM_WIFI_WDF_POWER_DEVICE_PREPARE_FOR_HIBERNATION);
+
+/*
+ * LEAVING D0 (0.149.0.0).
+ *
+ * MEASURED on the J514s, three times, the same instruction: a PASSIVE_LEVEL
+ * TCM read through the BAR0 backplane window (TcmBackplaneCopyOut ->
+ * HwRead32) took a synchronous external abort, ESR 0x92000410, and killed
+ * the guest -- about 200 s and 271 s into boots whose Wi-Fi never associated,
+ * and 448 s into a boot during Start -> Shut down with Fast Startup on.
+ *
+ * KMDF takes a device out of D0 as: this callback -> the Dx IRP, where
+ * pci.sys puts the function in D3hot -> (for a stop or remove only)
+ * ReleaseHardware. In D3hot a BAR read is an Unsupported Request, and this
+ * root complex turns that into an abort. Before this callback existed nothing
+ * stopped the 32 ms poll timer, a WDI work item's IOCTL wait, or the console
+ * dump on an IOCTL timeout before the function stopped decoding -- and on a
+ * sleep or hibernate there is no ReleaseHardware at all, so nothing EVER
+ * stopped them. This is the last point at which the function is guaranteed
+ * to decode, so everything that needs the device runs here, in the order
+ * AppleBcmWifiPlanD0Exit() pins:
+ *
+ *   1. stop the poll timer (waits out a running tick)
+ *   2. drain: mark closing, wait for every HwRundown holder to leave
+ *   3. HwStop: mask and ack the mailbox, mark the rings dead
+ *   4. the scoped F0 SSRESET quiesce, behind a config-space D0 proof -- so
+ *      the firmware stops mastering before ReleaseHardware hands the DART
+ *      back (the documented 0.69 order, now run while it is still safe)
+ *   5. close the BAR gate
+ *
+ * Steps 3-4 are skipped for a synthetic device, for a gate a failed D0 entry
+ * already closed, and for the hibernation-path target (never this device).
+ * Returns STATUS_SUCCESS always: a D0Exit failure only makes the framework
+ * mark the device failed, and the gate is closed either way.
+ */
 NTSTATUS
 AppleBcmWifiEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
+    uint32_t plan;
+    uint32_t steps = 0;
 
-    WIFI_LOG(DPFLTR_INFO_LEVEL, "d0-exit: target-state=%d\n", (int)TargetState);
-    if (!context->SyntheticDevice && TargetState != WdfPowerDeviceD0) {
-        /*
-         * Stop the completion-ring poll timer and mask hardware interrupts
-         * BEFORE the PCIe bus driver puts the endpoint into D3 (shutdown,
-         * sleep, or PnP remove). Without this, a poll tick firing after D3
-         * issues a BAR0 windowed TCM read to a D3 function and triggers a
-         * PCIe Unsupported Request / ARM64 SError.
-         */
+    plan = AppleBcmWifiPlanD0Exit(
+        (uint32_t)TargetState, context->SyntheticDevice ? 1 : 0,
+        AppleBcmWifiHwBarGateIsClosed(context) ? 1 : 0);
+
+    context->StartTelemetry.d0_exit_count++;
+    context->StartTelemetry.d0_exit_target_state = (uint32_t)TargetState;
+    context->StartTelemetry.d0_exit_plan = plan;
+    context->StartTelemetry.d0_exit_steps = 0;
+    context->StartTelemetry.d0_exit_pnp_state =
+        (uint32_t)WdfDeviceGetDevicePnpState(Device);
+    context->StartTelemetry.d0_exit_power_policy_state =
+        (uint32_t)WdfDeviceGetDevicePowerPolicyState(Device);
+    context->StartTelemetry.d0_exit_uptime_100ns =
+        (uint64_t)KeQueryInterruptTime();
+
+    WIFI_LOG(DPFLTR_INFO_LEVEL,
+             "D0Exit: target %d, plan 0x%03lx, pnp state 0x%lx, power "
+             "policy state 0x%lx\n",
+             (int)TargetState, (ULONG)plan,
+             (ULONG)context->StartTelemetry.d0_exit_pnp_state,
+             (ULONG)context->StartTelemetry.d0_exit_power_policy_state);
+
+    if ((plan & APPLE_BCM_WIFI_D0_EXIT_STOP_POLL) != 0) {
         AppleBcmWifiStopPollTimer(context);
-        AppleBcmWifiHwStop(context);
+        steps |= APPLE_BCM_WIFI_D0_EXIT_STOP_POLL;
     }
+    if ((plan & APPLE_BCM_WIFI_D0_EXIT_DRAIN) != 0) {
+        AppleBcmWifiHwDrainAccessors(context);
+        steps |= APPLE_BCM_WIFI_D0_EXIT_DRAIN;
+    }
+    if ((plan & APPLE_BCM_WIFI_D0_EXIT_HW_STOP) != 0) {
+        AppleBcmWifiHwStop(context);
+        steps |= APPLE_BCM_WIFI_D0_EXIT_HW_STOP;
+    }
+    if ((plan & APPLE_BCM_WIFI_D0_EXIT_QUIESCE) != 0) {
+        AppleBcmWifiHwQuiesceForRelease(context,
+                                        APPLE_BCM_WIFI_QUIESCE_SITE_D0_EXIT);
+        steps |= APPLE_BCM_WIFI_D0_EXIT_QUIESCE;
+    }
+    if ((plan & APPLE_BCM_WIFI_D0_EXIT_RESTART_ON_REENTRY) != 0)
+        context->FirmwareStoppedByD0Exit = TRUE;
+    if ((plan & APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE) != 0) {
+        AppleBcmWifiHwCloseBarGate(context);
+        steps |= APPLE_BCM_WIFI_D0_EXIT_CLOSE_GATE;
+    }
+
+    context->StartTelemetry.d0_exit_steps = steps;
+    /* Flushed: on a shutdown or a failed restart this may be the last record
+     * the device ever writes. */
+    AppleBcmWifiPublishTelemetry(context, TRUE,
+                                 APPLE_BCM_WIFI_PUBLISH_SITE_D0_EXIT);
     return STATUS_SUCCESS;
 }
 
@@ -3006,13 +3178,38 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
                                  APPLE_BCM_WIFI_TEARDOWN_RELEASE_ENTERED);
 
     if (!context->SyntheticDevice) {
+        BOOLEAN gateClosed = AppleBcmWifiHwBarGateIsClosed(context);
+
         /*
          * The poll timer first: its callback touches the rings and (on the
          * backplane backend) the config-space window, and both are about to
          * be torn down. Stop-with-wait is legal here (PASSIVE_LEVEL) and
-         * PollStopping closes the callback's re-arm race.
+         * PollStopping closes the callback's re-arm race. Normally D0Exit
+         * stopped it already; stopping twice is harmless.
          */
         AppleBcmWifiStopPollTimer(context);
+        /*
+         * THE FUNCTION IS ALREADY IN D3HOT HERE (0.149.0.0). KMDF runs
+         * D0Exit, then sends the Dx IRP, and only then calls this callback,
+         * so with the gate closed every BAR read below would be the external
+         * abort MEASURED on the J514s. D0Exit already stopped the rings and
+         * quiesced the firmware while the function still decoded; this path
+         * keeps that receipt and makes no device access. The gate is open
+         * only when no D0Exit ran -- PrepareHardware failed and the function
+         * never left D0 -- and then the quiesce below runs here, behind its
+         * own config-space proof of D0.
+         */
+        context->StartTelemetry.release_gate_state = 0;
+        if (gateClosed) {
+            context->StartTelemetry.release_gate_state |=
+                APPLE_BCM_WIFI_RELEASE_GATE_CLOSED_ON_ENTRY;
+            if (context->QuiesceSiteThisStart != 0)
+                context->StartTelemetry.release_gate_state |=
+                    APPLE_BCM_WIFI_RELEASE_GATE_QUIESCED_IN_D0;
+        } else {
+            /* Nothing else may be mid-access while the release runs. */
+            AppleBcmWifiHwDrainAccessors(context);
+        }
         /*
          * Quiesce the device and hand the DART mappings back BEFORE the BARs
          * go away. The provider holds this function's client slot and its
@@ -3039,7 +3236,24 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
          * -- including the second ReleaseHardware call after a failed
          * PrepareHardware, where BAR0 is already unmapped.
          */
-        AppleBcmWifiHwQuiesceForRelease(context);
+        if (!gateClosed) {
+            AppleBcmWifiHwQuiesceForRelease(
+                context, APPLE_BCM_WIFI_QUIESCE_SITE_RELEASE_HARDWARE);
+            context->StartTelemetry.release_gate_state |=
+                APPLE_BCM_WIFI_RELEASE_GATE_OPEN_QUIESCED_HERE;
+        } else if (context->QuiesceSiteThisStart == 0) {
+            /* Gate closed but nothing quiesced in D0 this start: record the
+             * refusal (SKIPPED_NOT_D0, no device access) rather than leave
+             * the receipt looking like the quiesce was never reached. */
+            AppleBcmWifiHwQuiesceForRelease(
+                context, APPLE_BCM_WIFI_QUIESCE_SITE_RELEASE_HARDWARE);
+        }
+        /* Firmware quiesced (or refused, recorded) BEFORE the DART handback:
+         * the documented order is unchanged. Close the gate for good before
+         * the BARs are unmapped. */
+        AppleBcmWifiHwCloseBarGate(context);
+        context->StartTelemetry.release_gate_state |=
+            APPLE_BCM_WIFI_RELEASE_GATE_CLOSED_HERE;
         AppleBcmWifiSetTeardownStage(
             context, APPLE_BCM_WIFI_TEARDOWN_RELEASE_QUIESCED);
         AppleBcmWifiReleaseDartClient(context);

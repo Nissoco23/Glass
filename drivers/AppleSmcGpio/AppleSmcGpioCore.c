@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleSmcGpioCore.h"
 
+#include <string.h>
+
 /* Linux hex_asc: lowercase hex digits (include/linux/hex.h), the exact
  * table macsmc_gpio_key()'s hex_asc_hi/hex_asc_lo index. */
 static const char hex_digits[16] = {
@@ -20,21 +22,53 @@ bool ntasi_smcgpio_pin_allowed(uint32_t pin)
     return (NTASI_SMCGPIO_ALLOWED_MASK & (UINT64_C(1) << pin)) != 0;
 }
 
-int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key)
+int ntasi_smcgpio_key_for_pin_format(uint32_t pin, uint32_t format,
+                                     uint32_t *key)
 {
+    uint32_t base;
+
     if (key == NULL)
         return NTASI_SMCGPIO_ERR_ARGUMENT;
     *key = 0;
     if (!ntasi_smcgpio_pin_valid(pin))
         return NTASI_SMCGPIO_ERR_ARGUMENT;
+    if (format == NTASI_SMCGPIO_KEY_FORMAT_GPIO)
+        base = (uint32_t)'P';
+    else if (format == NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO)
+        base = (uint32_t)'p';
+    else
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
 
     /* macsmc_gpio_key (gpio-macsmc.c:92-95):
      * base_key | hex_asc_hi(offset) << 8 | hex_asc_lo(offset), with
-     * base_key = _SMC_KEY("gP\0\0") (:254, :287). */
-    *key = ((uint32_t)'g' << 24) | ((uint32_t)'P' << 16) |
+     * base_key = _SMC_KEY("gP\0\0") (:254, :287) for apple,smc-gpio or
+     * _SMC_KEY("gp\0\0") (:291) for apple,smc-low-gpio. */
+    *key = ((uint32_t)'g' << 24) | (base << 16) |
            ((uint32_t)(uint8_t)hex_digits[(pin >> 4) & 0xFu] << 8) |
            (uint32_t)(uint8_t)hex_digits[pin & 0xFu];
     return NTASI_SMCGPIO_OK;
+}
+
+int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key)
+{
+    return ntasi_smcgpio_key_for_pin_format(
+        pin, NTASI_SMCGPIO_KEY_FORMAT_GPIO, key);
+}
+
+int ntasi_smcgpio_key_format_parse(const char *text, uint32_t *format)
+{
+    if (format == NULL)
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+    *format = NTASI_SMCGPIO_KEY_FORMAT_GPIO;
+    if (text == NULL)
+        return NTASI_SMCGPIO_ERR_ARGUMENT;
+    if (strcmp(text, "gP%02x") == 0)
+        return NTASI_SMCGPIO_OK;
+    if (strcmp(text, "gp%02x") == 0) {
+        *format = NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO;
+        return NTASI_SMCGPIO_OK;
+    }
+    return NTASI_SMCGPIO_ERR_REFUSED;
 }
 
 int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask)

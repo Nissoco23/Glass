@@ -66,6 +66,12 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     NTSTATUS MtpResetMaskStatus;
     UINT32 MtpResetDrives;
     UINT32 MtpResetLastLevel;
+    /* The key family of every pin this driver writes
+     * (NTASI_SMCGPIO_KEY_FORMAT_*), from the SMCG _DSD
+     * "ntasp,smc-gpio-key-format" read at prepare, and the status of that
+     * read.  "gP%02x" (apple,smc-gpio) unless the board says otherwise. */
+    UINT32 KeyFormat;
+    NTSTATUS KeyFormatStatus;
 
     /*
      * The record itself, plus the copy last written, so the IOCTL path only

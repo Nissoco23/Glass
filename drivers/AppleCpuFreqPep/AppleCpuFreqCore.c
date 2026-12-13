@@ -69,6 +69,17 @@ static const char kT8142SkinKeys[2][4] = {
     { 'T', 's', '1', 'P' },
 };
 
+/* T6030 (Apple M3 Pro / J514s) cluster OPP ladders from live pmgr ADT
+ * voltage-states1-sram (8 ECPU states) and voltage-states5-sram (20 PCPU states). */
+static const uint32_t kT6030EcpuMhz[9] = {
+    0u, 744u, 1044u, 1476u, 2004u, 2268u, 2448u, 2640u, 2748u
+};
+static const uint32_t kT6030PcpuMhz[21] = {
+    0u,    696u,  1092u, 1356u, 1596u, 1884u, 2172u, 2424u,
+    2616u, 2808u, 2988u, 3144u, 3288u, 3420u, 3576u, 3624u,
+    3708u, 3780u, 3864u, 3960u, 4056u
+};
+
 /* T6031 (Apple M3 Max) cluster OPP ladders. */
 static const uint32_t kT6031EcpuMhz[7] = {
     0u, 1020u, 1320u, 1704u, 2088u, 2484u, 2568u
@@ -277,6 +288,59 @@ static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8152 = {
     },
 };
 
+static const APPLE_CPUFREQ_SOC_PROFILE kProfileT6030 = {
+    .ChipId = 0x6030u,
+    .Name = "Apple M3 Pro (T6030)",
+    .DomainCount = 2u,
+    .MaxCpus = 12u,
+    .TransitionTimeoutUs = APPLE_CPUFREQ_PSTATE_TIMEOUT_DEFAULT_US,
+    .HasStatusCurPs = true,
+    .StepUpOnly = false,
+    .AcpiPathKind = AppleCpuFreqAcpiPathDieCl0C0,
+    .Domains = {
+        {
+            .Name = "ECPU0",
+            .AdtOppPropName = "voltage-states1-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x210E20000),
+            .FirstCpuUid = 0u,
+            .Members = 6u,
+            .MinState = 1u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 8u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 9u,
+            .StateMhz = kT6030EcpuMhz,
+            .ThermalMaxState = { 8u, 6u, 5u, 3u },
+        },
+        {
+            .Name = "PCPU0",
+            .AdtOppPropName = "voltage-states5-sram",
+            .AdtState0Default = 1u,
+            .BasePa = UINT64_C(0x211E20000),
+            .FirstCpuUid = 6u,
+            .Members = 6u,
+            .MinState = 2u,
+            .LowestNonlinearState = 2u,
+            .MaxState = 20u,
+            .SkipStateMask = 0u,
+            .StateTableLen = 21u,
+            .StateMhz = kT6030PcpuMhz,
+            .ThermalMaxState = { 20u, 17u, 13u, 8u },
+        },
+    },
+    .Thermal = {
+        .DieWarmUpDc = 920,  .DieWarmDnDc = 880,
+        .DieHotUpDc  = 980,  .DieHotDnDc  = 940,
+        .DieCritUpDc = 1040, .DieCritDnDc = 1000,
+        .UseSkinTemp = false,
+        .DieSmcKeyCount = 10u,
+        .DieSmcKeys = kT6031DieKeys,
+        .SkinSmcKeyCount = 0u,
+        .SkinSmcKeys = NULL,
+    },
+};
+
 static const APPLE_CPUFREQ_SOC_PROFILE kProfileT8103 = {
     .ChipId = 0x8103u,
     .Name = "Apple M1 (T8103)",
@@ -423,6 +487,8 @@ AppleCpuFreqProfileForChipId(uint32_t ChipId)
         return &kProfileT8152;
     case 0x8142u:
         return &kProfileT8142;
+    case 0x6030u:
+        return &kProfileT6030;
     case 0x6031u:
     case 0x6034u:
         return &kProfileT6031;
@@ -762,6 +828,10 @@ AppleCpuFreqPlanNextStep(
         uint32_t next = CurrentState + 1u;
         if (next < d->MinState)
             next = d->MinState;
+        while (next < TargetState && next < d->MaxState && next < 32u &&
+               (d->SkipStateMask & (1u << next)) != 0u) {
+            next++;
+        }
         *OutNextState = next;
         return true;
     }

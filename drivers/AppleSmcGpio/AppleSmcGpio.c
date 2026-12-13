@@ -460,17 +460,25 @@ AppleSmcGpioEvtDeviceAdd(
 /* -- controller lifecycle -------------------------------------------------- */
 
 /*
- * The multitouch reset line SET_MTP_RESET may drive, from the board's own
- * ACPI data: _DSD "ntasp,smc-gpio-pin-afe-reset" on this device (SMCG).  Mu
- * publishes it per board, so a default install needs no hand-set value.
- * Every failure (no _DSD, a malformed package, an absent property, a pin
- * outside the allow-list) leaves the mask 0, and SET_MTP_RESET then refuses
- * with STATUS_NOT_SUPPORTED exactly as before.  The parse is
- * ntasi_agx_dsd_parse_named_u32(), the tree's one ACPI package walker, which
- * validates the whole properties package.  PASSIVE_LEVEL, PrepareController.
+ * The board's own ACPI data for this device (SMCG), from one _DSD
+ * evaluation.  PASSIVE_LEVEL, PrepareController.
+ *
+ *  - "ntasp,smc-gpio-pin-afe-reset": the multitouch reset line
+ *    SET_MTP_RESET may drive.  Mu publishes it per board, so a default
+ *    install needs no hand-set value.  Every failure (no _DSD, a malformed
+ *    package, an absent property, a pin outside the allow-list) leaves the
+ *    mask 0, and SET_MTP_RESET then refuses with STATUS_NOT_SUPPORTED.
+ *  - "ntasp,smc-gpio-key-format": the key family of this controller's pins,
+ *    "gP%02x" (apple,smc-gpio) or "gp%02x" (apple,smc-low-gpio, where
+ *    T603x boards such as J514s wire their MTP resets).  Every failure,
+ *    including an absent property, keeps "gP%02x", what this driver always
+ *    wrote, so a board that publishes nothing is unchanged.
+ *
+ * The parse is the tree's one ACPI package walker (agx_dsd.c), which
+ * validates the whole properties package on every read.
  */
 static VOID
-AppleSmcGpioReadMtpResetPin(
+AppleSmcGpioReadBoardDsd(
     PAPPLE_SMCGPIO_CONTEXT Context
     )
 {
@@ -483,15 +491,22 @@ AppleSmcGpioReadMtpResetPin(
     ULONG_PTR returned = 0;
     uint32_t pin = 0;
     uint32_t mask = 0;
+    uint32_t format = NTASI_SMCGPIO_KEY_FORMAT_GPIO;
+    char formatText[16];
+    size_t argumentsSize = 0;
+    NTSTATUS evalStatus;
     NTSTATUS status;
+    int rc;
 
     PAGED_CODE();
 
     Context->MtpResetMask = 0;
+    Context->KeyFormat = NTASI_SMCGPIO_KEY_FORMAT_GPIO;
     reply = ExAllocatePool2(POOL_FLAG_PAGED, APPLE_SMCGPIO_DSD_REPLY_BYTES,
                             APPLE_SMCGPIO_POOL_TAG);
     if (reply == NULL) {
         Context->MtpResetMaskStatus = STATUS_INSUFFICIENT_RESOURCES;
+        Context->KeyFormatStatus = STATUS_INSUFFICIENT_RESOURCES;
         return;
     }
 
@@ -505,36 +520,63 @@ AppleSmcGpioReadMtpResetPin(
     WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
         &options, WDF_REL_TIMEOUT_IN_SEC(APPLE_SMCGPIO_DSD_TIMEOUT_SECONDS));
-    status = WdfIoTargetSendIoctlSynchronously(
+    evalStatus = WdfIoTargetSendIoctlSynchronously(
         WdfDeviceGetIoTarget(Context->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
         &inputDescriptor, &outputDescriptor, &options, &returned);
 
     output = (const ACPI_EVAL_OUTPUT_BUFFER *)reply;
-    if (NT_SUCCESS(status) &&
+    if (NT_SUCCESS(evalStatus) &&
         (returned < FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument) ||
          output->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
          output->Length > returned ||
          output->Length < FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument)))
-        status = STATUS_ACPI_INVALID_DATA;
+        evalStatus = STATUS_ACPI_INVALID_DATA;
+    if (NT_SUCCESS(evalStatus))
+        argumentsSize = (size_t)(output->Length -
+                                 FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,
+                                              Argument));
+
+    status = evalStatus;
     if (NT_SUCCESS(status) &&
         ntasi_agx_dsd_parse_named_u32(
-            output->Argument,
-            (size_t)(output->Length -
-                     FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument)),
-            output->Count, "ntasp,smc-gpio-pin-afe-reset",
-            &pin) != NTASI_AGX_DSD_OK)
+            output->Argument, argumentsSize, output->Count,
+            "ntasp,smc-gpio-pin-afe-reset", &pin) != NTASI_AGX_DSD_OK)
         status = STATUS_NOT_FOUND;
     if (NT_SUCCESS(status) &&
         ntasi_smcgpio_mtp_reset_mask(pin, &mask) != NTASI_SMCGPIO_OK)
         status = STATUS_INVALID_PARAMETER;
-    ExFreePoolWithTag(reply, APPLE_SMCGPIO_POOL_TAG);
-
     Context->MtpResetMaskStatus = status;
     if (NT_SUCCESS(status))
         Context->MtpResetMask = mask;
-    SMCGPIO_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
+
+    status = evalStatus;
+    if (NT_SUCCESS(status)) {
+        rc = ntasi_agx_dsd_parse_named_string(
+            output->Argument, argumentsSize, output->Count,
+            "ntasp,smc-gpio-key-format", formatText, sizeof(formatText));
+        if (rc == NTASI_AGX_DSD_MISSING)
+            status = STATUS_NOT_FOUND;
+        else if (rc != NTASI_AGX_DSD_OK)
+            status = STATUS_ACPI_INVALID_DATA;
+        else if (ntasi_smcgpio_key_format_parse(formatText, &format) !=
+                 NTASI_SMCGPIO_OK)
+            status = STATUS_INVALID_PARAMETER;
+    }
+    Context->KeyFormatStatus = status;
+    if (NT_SUCCESS(status))
+        Context->KeyFormat = format;
+    ExFreePoolWithTag(reply, APPLE_SMCGPIO_POOL_TAG);
+
+    SMCGPIO_LOG(NT_SUCCESS(Context->MtpResetMaskStatus) ? DPFLTR_INFO_LEVEL
+                                                        : DPFLTR_WARNING_LEVEL,
                 "multitouch reset pin from _DSD: %lu, mask %08lX (%08lX)\n",
-                (ULONG)pin, (ULONG)Context->MtpResetMask, (ULONG)status);
+                (ULONG)pin, (ULONG)Context->MtpResetMask,
+                (ULONG)Context->MtpResetMaskStatus);
+    SMCGPIO_LOG(DPFLTR_INFO_LEVEL,
+                "pin key format from _DSD: %s (%08lX)\n",
+                Context->KeyFormat == NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO ?
+                    "gp%02x" : "gP%02x",
+                (ULONG)Context->KeyFormatStatus);
 }
 
 NTSTATUS
@@ -570,7 +612,7 @@ AppleSmcGpioPrepareController(
                 context->Hw.Asc.Length, context->Hw.Sram.Length,
                 context->Hw.Sram.Physical);
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_RESOURCES_MAPPED);
-    AppleSmcGpioReadMtpResetPin(context);
+    AppleSmcGpioReadBoardDsd(context);
     AppleSmcGpioPublishTelemetry(context, TRUE);
     /*
      * Publish the context to the preprocess path LAST: from this point the
@@ -634,6 +676,8 @@ AppleSmcGpioPublishPinDiag(
         L"AppleSmcGpioPinDiagMtpResetLastLevel",
         L"AppleSmcGpioPinDiagMtpResetMask",
         L"AppleSmcGpioPinDiagMtpResetMaskStatus",
+        L"AppleSmcGpioPinDiagKeyFormat",
+        L"AppleSmcGpioPinDiagKeyFormatStatus",
     };
     ULONG values[RTL_NUMBER_OF(names)];
     WDFKEY key;
@@ -654,6 +698,8 @@ AppleSmcGpioPublishPinDiag(
     values[7] = Context->MtpResetLastLevel;
     values[8] = Context->MtpResetMask;
     values[9] = (ULONG)Context->MtpResetMaskStatus;
+    values[10] = Context->KeyFormat;
+    values[11] = (ULONG)Context->KeyFormatStatus;
     status = WdfDeviceOpenRegistryKey(Context->Device, PLUGPLAY_REGKEY_DRIVER,
                                       KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
                                       &key);
@@ -712,7 +758,8 @@ AppleSmcGpioReleaseResetPinsAtStart(
         if ((mask & (1UL << pin)) == 0)
             continue;
         if (!ntasi_smcgpio_pin_allowed(pin) ||
-            ntasi_smcgpio_key_for_pin(pin, &smcKey) != NTASI_SMCGPIO_OK) {
+            ntasi_smcgpio_key_for_pin_format(pin, Context->KeyFormat,
+                                                 &smcKey) != NTASI_SMCGPIO_OK) {
             Context->ReleaseAtStartStatus = STATUS_INVALID_PARAMETER;
             continue;
         }
@@ -1116,7 +1163,8 @@ AppleSmcGpioWriteGpioPinsUsingMask(
         uint32_t key;
         uint32_t command;
 
-        if (ntasi_smcgpio_key_for_pin(ops[index].pin, &key) !=
+        if (ntasi_smcgpio_key_for_pin_format(ops[index].pin,
+                                             context->KeyFormat, &key) !=
             NTASI_SMCGPIO_OK) {
             context->StartTelemetry.last_write_status =
                 (int32_t)STATUS_INVALID_PARAMETER;
@@ -2115,7 +2163,7 @@ AppleSmcGpioDiagIo(
         /*
          * The multitouch reset line, and nothing else: the pin the board
          * publishes as "ntasp,smc-gpio-pin-afe-reset" in this device's _DSD
-         * (read at prepare, AppleSmcGpioReadMtpResetPin), driven to Key[0]
+         * (read at prepare, AppleSmcGpioReadBoardDsd), driven to Key[0]
          * (0 = asserted, 1 = released; the line is active-low).  The caller
          * cannot name a pin.  This exists because GpioClx refuses
          * AppleMtpHid's resource-hub connection on J815 (an open with
@@ -2138,7 +2186,8 @@ AppleSmcGpioDiagIo(
             if ((Context->MtpResetMask & (1UL << pin)) == 0)
                 continue;
             if (!ntasi_smcgpio_pin_allowed(pin) ||
-                ntasi_smcgpio_key_for_pin(pin, &smcKey) != NTASI_SMCGPIO_OK)
+                ntasi_smcgpio_key_for_pin_format(pin, Context->KeyFormat,
+                                                 &smcKey) != NTASI_SMCGPIO_OK)
                 return AppleSmcGpioDiagResult(Context,
                                               STATUS_INVALID_PARAMETER,
                                               FALSE);

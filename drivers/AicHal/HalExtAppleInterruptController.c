@@ -88,6 +88,59 @@
 #define NTASI_NT_26200_UPDATE_GIC3_LINE_ADD UINT32_C(0x91110129)
 #define NTASI_NT_26200_UPDATE_PSCI_START_BL UINT32_C(0x97e7bab7)
 
+/* Exact ISO-derived Windows 11 ARM64 26H2 (26300.9457) identity, verified
+ * against Microsoft public ntkrnlmp.pdb {7A9F162A-39E8-9C67-CD02-CF2126D51A65}. */
+#define NTASI_NT_26300_TIMESTAMP UINT32_C(0x409ce488)
+#define NTASI_NT_26300_CHECKSUM UINT32_C(0x00b11d3b)
+#define NTASI_NT_26300_IMAGE_SIZE UINT32_C(0x0124a000)
+#define NTASI_NT_26300_VECTORS_RVA UINT32_C(0x00636800)
+#define NTASI_NT_26300_REGISTER_CONTROLLER_RVA UINT32_C(0x00497470)
+#define NTASI_NT_26300_REGISTER_LINE_RVA UINT32_C(0x00497860)
+#define NTASI_NT_26300_GIC3_LOCAL_HOOK_RVA UINT32_C(0x004aaba4)
+#define NTASI_NT_26300_GIC3_INITIALIZE_LOCAL_RVA UINT32_C(0x004aa1b0)
+#define NTASI_NT_26300_GIC3_LINE_HOOK_RVA UINT32_C(0x004aabf8)
+#define NTASI_NT_26300_GIC3_SET_LINE_STATE_RVA UINT32_C(0x004ab0f0)
+#define NTASI_NT_26300_PSCI_START_HOOK_RVA UINT32_C(0x00a9d2bc)
+#define NTASI_NT_26300_PSCI_START_PROCESSOR_RVA UINT32_C(0x0047da38)
+#define NTASI_NT_26300_INTERRUPT_REGISTRATION_ALLOWED_RVA UINT32_C(0x00c03c30)
+#define NTASI_NT_26300_INTERRUPT_CONTROLLER_RVA UINT32_C(0x00c10510)
+#define NTASI_NT_26300_INTERRUPT_IPI_LINES_RVA UINT32_C(0x00c105a0)
+#define NTASI_NT_26300_MM_GET_PHYSICAL_ADDRESS_RVA UINT32_C(0x003995b0)
+#define NTASI_NT_26300_SWEEP_ICACHE_RANGE_RVA UINT32_C(0x00259bb0)
+#define NTASI_NT_26300_GIC3_LOCAL_ADRP UINT32_C(0x90000009)
+#define NTASI_NT_26300_GIC3_LOCAL_ADD UINT32_C(0x9106c12a)
+#define NTASI_NT_26300_GIC3_LINE_ADRP UINT32_C(0xb0000009)
+#define NTASI_NT_26300_GIC3_LINE_ADD UINT32_C(0x9103c129)
+#define NTASI_NT_26300_PSCI_START_BL UINT32_C(0x97e781df)
+
+/* Windows Update 24H2 ARM64 kernel 10.0.26100.10248 (RollupFix 26100.10248),
+ * observed on J514s. Verified against Microsoft public ntkrnlmp.pdb
+ * {E5729E50-20A7-6B00-FDE2-8481B50D0655} age 1; hook-site instruction words
+ * read from the image by nt_resolve_check. */
+#define NTASI_NT_26100_10248_TIMESTAMP UINT32_C(0x36ebf1cf)
+#define NTASI_NT_26100_10248_CHECKSUM UINT32_C(0x00b29c26)
+#define NTASI_NT_26100_10248_IMAGE_SIZE UINT32_C(0x0124a000)
+#define NTASI_NT_26100_10248_VECTORS_RVA UINT32_C(0x0064d800)
+#define NTASI_NT_26100_10248_REGISTER_CONTROLLER_RVA UINT32_C(0x0049daa0)
+#define NTASI_NT_26100_10248_REGISTER_LINE_RVA UINT32_C(0x0049de90)
+#define NTASI_NT_26100_10248_GIC3_LOCAL_HOOK_RVA UINT32_C(0x004b2294)
+#define NTASI_NT_26100_10248_GIC3_INITIALIZE_LOCAL_RVA UINT32_C(0x004b18a0)
+#define NTASI_NT_26100_10248_GIC3_LINE_HOOK_RVA UINT32_C(0x004b22e8)
+#define NTASI_NT_26100_10248_GIC3_SET_LINE_STATE_RVA UINT32_C(0x004b27e0)
+#define NTASI_NT_26100_10248_PSCI_START_HOOK_RVA UINT32_C(0x00ab12bc)
+#define NTASI_NT_26100_10248_PSCI_START_PROCESSOR_RVA UINT32_C(0x00482978)
+#define NTASI_NT_26100_10248_INTERRUPT_REGISTRATION_ALLOWED_RVA                \
+    UINT32_C(0x00c03c54)
+#define NTASI_NT_26100_10248_INTERRUPT_CONTROLLER_RVA UINT32_C(0x00c10638)
+#define NTASI_NT_26100_10248_INTERRUPT_IPI_LINES_RVA UINT32_C(0x00c106c8)
+#define NTASI_NT_26100_10248_MM_GET_PHYSICAL_ADDRESS_RVA UINT32_C(0x0039e6d0)
+#define NTASI_NT_26100_10248_SWEEP_ICACHE_RANGE_RVA UINT32_C(0x00259710)
+#define NTASI_NT_26100_10248_GIC3_LOCAL_ADRP UINT32_C(0xf0ffffe9)
+#define NTASI_NT_26100_10248_GIC3_LOCAL_ADD UINT32_C(0x9122812a)
+#define NTASI_NT_26100_10248_GIC3_LINE_ADRP UINT32_C(0x90000009)
+#define NTASI_NT_26100_10248_GIC3_LINE_ADD UINT32_C(0x911f8129)
+#define NTASI_NT_26100_10248_PSCI_START_BL UINT32_C(0x97e745af)
+
 #define NTASI_REGISTER_CONTROLLER_SCAN_SIZE UINT32_C(0x3f0)
 #define NTASI_REGISTER_CONTROLLER_COUNT_SCAN_START UINT32_C(0x300)
 
@@ -154,6 +207,29 @@ static volatile ULONG gNtasiProgress;
 static volatile ULONG gNtasiTraceIndex;
 static volatile ULONG gNtasiTrace[32];
 
+/*
+ * The two progress steps the hypervisor acts on: Aura's T6030 AIC hold
+ * releases on LOCAL_UNIT_READY and IOUNIT_ENTER, reported through the
+ * NTAIC call 0x103.  Every other step stays in gNtasiTrace only, so the
+ * hot path issues no SMC.  The C_ASSERTs below the step list keep these in
+ * step with NTASI_STEP_*.
+ */
+#define NTASI_SMC_STEP_LOCAL_UNIT_READY 35u
+#define NTASI_SMC_STEP_IOUNIT_ENTER     23u
+
+static void NtasiReportProgressSmc(ULONG Step)
+{
+    register ULONGLONG X0 __asm("x0") = UINT64_C(0x4e54414943);
+    register ULONGLONG X1 __asm("x1") = UINT64_C(0x103);
+    register ULONGLONG X2 __asm("x2") = (ULONGLONG)Step;
+
+    /* Leaf SMC: x18/KPCR is neither an operand nor a clobber. */
+    __asm__ __volatile__("smc #0"
+                         : "+r"(X0), "+r"(X1), "+r"(X2)
+                         :
+                         : "memory");
+}
+
 static void NtasiRecord(ULONG Step)
 {
     ULONG Index = gNtasiTraceIndex;
@@ -162,6 +238,9 @@ static void NtasiRecord(ULONG Step)
         gNtasiTrace[Index] = Step;
         gNtasiTraceIndex = Index + 1;
     }
+    if (Step == NTASI_SMC_STEP_LOCAL_UNIT_READY ||
+        Step == NTASI_SMC_STEP_IOUNIT_ENTER)
+        NtasiReportProgressSmc(Step);
     gNtasiProgress = Step;
 }
 
@@ -337,6 +416,8 @@ static void NtasiRecord(ULONG Step)
 #define NTASI_STEP_LINES_EARLY      32
 #define NTASI_STEP_LINES_EARLY_FAIL 33
 #define NTASI_STEP_LINES_EARLY_OK   34
+C_ASSERT(NTASI_STEP_LOCAL_UNIT_READY == NTASI_SMC_STEP_LOCAL_UNIT_READY);
+C_ASSERT(NTASI_STEP_IOUNIT_ENTER == NTASI_SMC_STEP_IOUNIT_ENTER);
 
 #define NTASI_ACCEPT_FATAL_ARGUMENTS 1u
 #define NTASI_ACCEPT_FATAL_CPU       2u
@@ -507,6 +588,54 @@ static const NTASI_KERNEL_IDENTITY gKernelIdentities[] = {
         NTASI_NT_26200_UPDATE_GIC3_LINE_ADRP,
         NTASI_NT_26200_UPDATE_GIC3_LINE_ADD,
         NTASI_NT_26200_UPDATE_PSCI_START_BL,
+    },
+    {
+        NTASI_NT_26300_TIMESTAMP,
+        NTASI_NT_26300_CHECKSUM,
+        NTASI_NT_26300_IMAGE_SIZE,
+        NTASI_NT_26300_VECTORS_RVA,
+        NTASI_NT_26300_REGISTER_CONTROLLER_RVA,
+        NTASI_NT_26300_REGISTER_LINE_RVA,
+        NTASI_NT_26300_GIC3_LOCAL_HOOK_RVA,
+        NTASI_NT_26300_GIC3_INITIALIZE_LOCAL_RVA,
+        NTASI_NT_26300_GIC3_LINE_HOOK_RVA,
+        NTASI_NT_26300_GIC3_SET_LINE_STATE_RVA,
+        NTASI_NT_26300_PSCI_START_HOOK_RVA,
+        NTASI_NT_26300_PSCI_START_PROCESSOR_RVA,
+        NTASI_NT_26300_INTERRUPT_REGISTRATION_ALLOWED_RVA,
+        NTASI_NT_26300_INTERRUPT_CONTROLLER_RVA,
+        NTASI_NT_26300_INTERRUPT_IPI_LINES_RVA,
+        NTASI_NT_26300_MM_GET_PHYSICAL_ADDRESS_RVA,
+        NTASI_NT_26300_SWEEP_ICACHE_RANGE_RVA,
+        NTASI_NT_26300_GIC3_LOCAL_ADRP,
+        NTASI_NT_26300_GIC3_LOCAL_ADD,
+        NTASI_NT_26300_GIC3_LINE_ADRP,
+        NTASI_NT_26300_GIC3_LINE_ADD,
+        NTASI_NT_26300_PSCI_START_BL,
+    },
+    {
+        NTASI_NT_26100_10248_TIMESTAMP,
+        NTASI_NT_26100_10248_CHECKSUM,
+        NTASI_NT_26100_10248_IMAGE_SIZE,
+        NTASI_NT_26100_10248_VECTORS_RVA,
+        NTASI_NT_26100_10248_REGISTER_CONTROLLER_RVA,
+        NTASI_NT_26100_10248_REGISTER_LINE_RVA,
+        NTASI_NT_26100_10248_GIC3_LOCAL_HOOK_RVA,
+        NTASI_NT_26100_10248_GIC3_INITIALIZE_LOCAL_RVA,
+        NTASI_NT_26100_10248_GIC3_LINE_HOOK_RVA,
+        NTASI_NT_26100_10248_GIC3_SET_LINE_STATE_RVA,
+        NTASI_NT_26100_10248_PSCI_START_HOOK_RVA,
+        NTASI_NT_26100_10248_PSCI_START_PROCESSOR_RVA,
+        NTASI_NT_26100_10248_INTERRUPT_REGISTRATION_ALLOWED_RVA,
+        NTASI_NT_26100_10248_INTERRUPT_CONTROLLER_RVA,
+        NTASI_NT_26100_10248_INTERRUPT_IPI_LINES_RVA,
+        NTASI_NT_26100_10248_MM_GET_PHYSICAL_ADDRESS_RVA,
+        NTASI_NT_26100_10248_SWEEP_ICACHE_RANGE_RVA,
+        NTASI_NT_26100_10248_GIC3_LOCAL_ADRP,
+        NTASI_NT_26100_10248_GIC3_LOCAL_ADD,
+        NTASI_NT_26100_10248_GIC3_LINE_ADRP,
+        NTASI_NT_26100_10248_GIC3_LINE_ADD,
+        NTASI_NT_26100_10248_PSCI_START_BL,
     },
 };
 
@@ -811,6 +940,20 @@ NtasiResolveControllerCount(volatile UCHAR *KernelBase, ULONG ImageSize,
  */
 #define NTASI_KERNEL_BASE_MAX_SCAN UINT32_C(0x01000000)
 
+static BOOLEAN NtasiIsVaReadable(const volatile void *Address)
+{
+    ULONGLONG Par;
+    ULONGLONG Va = (ULONGLONG)(ULONG_PTR)Address;
+
+    __asm__ __volatile__("at s1e1r, %1\n\t"
+                         "isb\n\t"
+                         "mrs %0, par_el1"
+                         : "=r"(Par)
+                         : "r"(Va)
+                         : "memory");
+    return (Par & UINT64_C(1)) == 0;
+}
+
 static volatile UCHAR *
 NtasiFindKernelBaseFromVbar(ULONGLONG Vbar)
 {
@@ -824,6 +967,9 @@ NtasiFindKernelBaseFromVbar(ULONGLONG Vbar)
 
         if ((ULONG_PTR)Candidate > Page) {
             break;
+        }
+        if (!NtasiIsVaReadable(Candidate)) {
+            continue;
         }
         if (ntasi_nt_probe_image_header(Candidate, UINT32_C(0x1000),
                                         &ImageSize) != NTASI_NT_RESOLVE_OK) {
@@ -1084,7 +1230,8 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
         }
         KernelBase =
             (volatile UCHAR *)(ULONG_PTR)(Vbar - Candidate->VectorsRva);
-        if (NtasiReadU16(KernelBase) != NTASI_MZ_SIGNATURE) {
+        if (!NtasiIsVaReadable(KernelBase) ||
+            NtasiReadU16(KernelBase) != NTASI_MZ_SIGNATURE) {
             continue;
         }
         PeOffset = NtasiReadU32(KernelBase + 0x3c);
@@ -1092,6 +1239,9 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
             continue;
         }
         Pe = KernelBase + PeOffset;
+        if (!NtasiIsVaReadable(Pe) || !NtasiIsVaReadable(Pe + 24 + 68)) {
+            continue;
+        }
         if (NtasiReadU32(Pe) == NTASI_PE_SIGNATURE &&
             NtasiReadU16(Pe + 4) == NTASI_PE_MACHINE_ARM64 &&
             NtasiReadU32(Pe + 8) == Candidate->TimeDateStamp &&
@@ -3763,6 +3913,21 @@ static BOOLEAN NtasiQueryMsiBankProfile(
         }
         return TRUE;
     }
+    if (ntasi_aic3_is_t6030_msi_profile(
+            (uint32_t)Context->Firmware.generation,
+            Context->Firmware.chip_id,
+            Context->Layout.nr_irq) != 0) {
+        if (MsiFirstOut != NULL) {
+            *MsiFirstOut = NTASI_AIC3_T6030_MSI_FIRST;
+        }
+        if (MsiLastOut != NULL) {
+            *MsiLastOut = NTASI_AIC3_T6030_MSI_LAST;
+        }
+        if (NrIrqOut != NULL) {
+            *NrIrqOut = NTASI_AIC3_T6030_NR_IRQ;
+        }
+        return TRUE;
+    }
     return FALSE;
 }
 
@@ -3880,7 +4045,9 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
             ? NTASI_AIC1_T8103_NR_IRQ
             : (Context->Firmware.chip_id == UINT32_C(0x6031)
                    ? NTASI_AIC3_T6031_NR_IRQ
-                   : NTASI_AIC2_T6020_NR_IRQ);
+                   : (Context->Firmware.chip_id == UINT32_C(0x6030)
+                          ? NTASI_AIC3_T6030_NR_IRQ
+                          : NTASI_AIC2_T6020_NR_IRQ));
     gNtasiMsiProfileGeneration = (ULONG)Context->Firmware.generation;
     gNtasiMsiProfileChipId = (ULONG)Context->Firmware.chip_id;
     gNtasiMsiProfileNrIrq = (ULONG)Context->Layout.nr_irq;
@@ -3899,7 +4066,8 @@ static BOOLEAN NtasiHasT6020MsiBank(PNTASI_AIC_CONTEXT Context)
          ((ULONG)Context->Firmware.generation == 2 &&
           Context->Firmware.chip_id == UINT32_C(0x6020)) ||
          ((ULONG)Context->Firmware.generation == 3 &&
-          Context->Firmware.chip_id == UINT32_C(0x6031)))) {
+          (Context->Firmware.chip_id == UINT32_C(0x6031) ||
+           Context->Firmware.chip_id == UINT32_C(0x6030))))) {
         gNtasiMsiProfileMismatchCount += 1;
         NTASI_MARK(NTASI_STEP_MSI_PROFILE_MISS);
     }

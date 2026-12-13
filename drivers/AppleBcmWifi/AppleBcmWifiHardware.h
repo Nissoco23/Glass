@@ -1922,8 +1922,54 @@ VOID AppleBcmWifiHwStop(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
  * strictly AFTER AppleBcmWifiHwStop() and BEFORE the DART client release.
  * VOID: teardown must proceed whatever the outcome; the receipt is
  * release_quiesce_state / release_watchdog_state.
+ *
+ * 0.149.0.0: it must also run while the function is in D0 -- EvtDeviceD0Exit
+ * for D3Final, or in place on a failed D0 entry -- because by the time
+ * EvtDeviceReleaseHardware runs pci.sys has already moved the function to
+ * D3hot. With the BAR gate closed it refuses (SKIPPED_NOT_D0); otherwise a
+ * config-space proof of D0 + memory decode is taken first and a failed proof
+ * refuses (SKIPPED_NOT_DECODING). Site is an APPLE_BCM_WIFI_QUIESCE_SITE_*.
  */
 VOID AppleBcmWifiHwQuiesceForRelease(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG Site);
+
+/*
+ * The BAR access gate and the runtime rundown (0.149.0.0); the contract is
+ * at HwBarGateClosed in AppleBcmWifi.h.
+ *
+ *   HwAccessBegin/End   bracket a runtime path that reaches the BARs. Begin
+ *                       fails (and the caller must not touch the device)
+ *                       once D0Exit has started or the gate is closed.
+ *                       Callable at IRQL <= DISPATCH_LEVEL.
+ *   HwClosing           D0Exit is draining: long loops stop early.
+ *   HwDrainAccessors    PASSIVE_LEVEL. Marks the device closing and waits
+ *                       for every holder to leave. Idempotent.
+ *   HwCloseBarGate      no BAR access from here on (D0Exit, after its own
+ *                       device steps). Idempotent.
+ *   HwReopenBarGate     PrepareHardware and D0Entry: the function is in D0
+ *                       again; the rundown is re-armed. Returns TRUE when it
+ *                       actually reopened a closed gate.
+ *   HwBarGateIsClosed   the current state, for planning.
+ */
+BOOLEAN AppleBcmWifiHwAccessBegin(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiHwAccessEnd(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+BOOLEAN AppleBcmWifiHwClosing(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiHwDrainAccessors(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+VOID AppleBcmWifiHwCloseBarGate(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+BOOLEAN AppleBcmWifiHwReopenBarGate(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+BOOLEAN AppleBcmWifiHwBarGateIsClosed(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/*
+ * Config-space-only proof that function 0 is in D0 and decoding memory
+ * (enum apple_bcm_wifi_function_decode); never touches a BAR. Fills the v76
+ * release_decode_* receipt. PASSIVE_LEVEL (bus-interface config access).
+ */
+uint32_t AppleBcmWifiHwProveFunctionDecodes(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* ==========================================================================

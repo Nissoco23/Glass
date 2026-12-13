@@ -264,6 +264,15 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS UINT64_C(0x410)
 #define NTASI_ANS_PMGR_WORD_SIZE            UINT64_C(4)
 
+/* Verified from live macOS 27.3 J514s ADT (M3 Pro, Mac15,6, T6030).
+ * T6030 has ANS, APCIE_ST, and APCIE_SYS_ST in pmgr@350700000; APCIE_SYS_ST1
+ * is absent on this single-channel die. */
+#define NTASI_ANS_T6030_ASC_BASE                 UINT64_C(0x389400000)
+#define NTASI_ANS_PMGR_T6030_BASE                UINT64_C(0x350700000)
+#define NTASI_ANS_PMGR_T6030_OFFSET_ANS          UINT64_C(0x510)
+#define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST     UINT64_C(0x568)
+#define NTASI_ANS_PMGR_T6030_OFFSET_APCIE_ST_SYS UINT64_C(0x5b0)
+
 /* Verified from aurora/linux t6031-nvme.dtsi, t6031-pmgr.dtsi, t6031-dieX.dtsi
  * and live 27.2 J516c ADT (M3 Max). */
 #define NTASI_ANS_T6031_ASC_BASE                 UINT64_C(0x349400000)

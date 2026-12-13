@@ -519,14 +519,16 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
         !asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
                                      Info->Pitch)
 #if APPLE_DISPLAY_DIRECT_SESSION
-        /* J813 / J815 / J516c gate 6: board native framebuffer. */
+        /* J813 / J815 / J516c / J313 gate 6: board native framebuffer. */
         && !(AppleDisplayDirectOwnerActive() &&
              (asi_disp_fb_is_j813_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               asi_disp_fb_is_j815_native(Info->Width, Info->Height,
                                          Info->Pitch) ||
               asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
-                                          Info->Pitch)))
+                                          Info->Pitch) ||
+              asi_disp_fb_is_j313_native(Info->Width, Info->Height,
+                                         Info->Pitch)))
 #endif
     ) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -2496,11 +2498,20 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             OwnerBoard->board_id == ASI_DCP_BOARD_J516C) {
             PanelWidthMm = OwnerBoard->panel_width_mm;
             PanelHeightMm = OwnerBoard->panel_height_mm;
+        } else if (OwnerBoard != NULL &&
+                   OwnerBoard->board_id == ASI_DCP_BOARD_J313) {
+            PanelWidthMm = OwnerBoard->panel_width_mm;
+            PanelHeightMm = OwnerBoard->panel_height_mm;
         } else if (asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
                                               Device->PostDisplayInfo.Height,
                                               Device->PostDisplayInfo.Pitch)) {
             PanelWidthMm = ASI_DISP_J815_WIDTH_MM;
             PanelHeightMm = ASI_DISP_J815_HEIGHT_MM;
+        } else if (asi_disp_fb_is_j313_native(Device->PostDisplayInfo.Width,
+                                              Device->PostDisplayInfo.Height,
+                                              Device->PostDisplayInfo.Pitch)) {
+            PanelWidthMm = ASI_DISP_J313_WIDTH_MM;
+            PanelHeightMm = ASI_DISP_J313_HEIGHT_MM;
         }
         /* Preserve APPLE_DISPLAY_DEVICE / AGXW_ADAPTER crash-snapshot layout by
          * keeping the J516c 256-byte HDR/P3 EDID alongside the 128-byte base. */
@@ -2541,10 +2552,18 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         }
         if (
 #if APPLE_DISPLAY_DIRECT_SESSION
-            /* J813 / J815 / J516c gate 6: the raster of its own geometry. */
+            /* J813 / J815 / J516c / J313 gate 6: the raster of its own geometry. */
             ((OwnerBoard != NULL &&
               OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
                  ? asi_disp_timing_j516c_fixed(RefreshHz, &Device->NativeTiming)
+                 : ((OwnerBoard != NULL &&
+                     OwnerBoard->board_id == ASI_DCP_BOARD_J313) ||
+                    (AppleDisplayDirectOwnerActive() &&
+                     asi_disp_fb_is_j313_native(Device->PostDisplayInfo.Width,
+                                                Device->PostDisplayInfo.Height,
+                                                Device->PostDisplayInfo.Pitch)))
+                       ? asi_disp_timing_j313_fixed(RefreshHz,
+                                                    &Device->NativeTiming)
                  : (AppleDisplayDirectOwnerActive() &&
                     asi_disp_fb_is_j815_native(Device->PostDisplayInfo.Width,
                                                Device->PostDisplayInfo.Height,
@@ -5306,6 +5325,7 @@ static NTSTATUS AppleDisplayCommitVidPnInner(
             Device->FullscreenPresentPending = FALSE;
             InterlockedExchange(&Device->CurrentRotation,
                                 (LONG)D3DKMDT_VPPR_IDENTITY);
+
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         return Status;
@@ -5409,6 +5429,7 @@ ReleaseSourceModeSet:
         Status = ReleaseStatus;
     }
     if (NT_SUCCESS(Status)) {
+        BOOLEAN DidWakePanel = FALSE;
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
         /* The pinned modes and path validated above: dxgkrnl will now treat
          * source0/target0 as a LIVE committed path, so the cofunc rotation
@@ -5434,8 +5455,21 @@ ReleaseSourceModeSet:
              * the complete physical image; move/dirty deltas describe the
              * old orientation and are not sufficient by themselves. */
             Device->FullscreenPresentPending = TRUE;
+#if APPLE_DISPLAY_DIRECT_SESSION
+            if (Device->BlankedForTopologyRelease &&
+                AppleDisplayDirectOwnerActive()) {
+                Device->BlankedForTopologyRelease = FALSE;
+                (VOID)AppleDisplayDirectOwnerSetPanelPower(TRUE);
+                DidWakePanel = TRUE;
+            }
+#endif
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (DidWakePanel && AppleDisplayDirectOwnerActive()) {
+            AppleDisplayDirectOwnerDeliverPending();
+        }
+#endif
     }
     return Status;
 }
@@ -6560,6 +6594,36 @@ BOOLEAN AppleDisplayLibraryIsPanelPowered(_In_ const PVOID Context)
         return AppleDisplayDirectOwnerPanelOn();
 #endif
     return Device->DcpPlatform.Rtkit.PanelPowered != FALSE;
+}
+
+BOOLEAN AppleDisplayLibraryIsCommitted(_In_ const PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
+    return (Device != NULL && Device->Committed) ? TRUE : FALSE;
+}
+
+VOID AppleDisplayLibraryBlankForTopologyRelease(_In_ const PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
+    BOOLEAN DidBlank = FALSE;
+    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (Device->Started && !Device->Committed && !Device->BlankedForTopologyRelease) {
+#if APPLE_DISPLAY_DIRECT_SESSION
+        if (AppleDisplayDirectOwnerActive()) {
+            (VOID)AppleDisplayDirectOwnerSetPanelPower(FALSE);
+            Device->BlankedForTopologyRelease = TRUE;
+            DidBlank = TRUE;
+        }
+#endif
+    }
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_DIRECT_SESSION
+    if (DidBlank && AppleDisplayDirectOwnerActive()) {
+        AppleDisplayDirectOwnerDeliverPending();
+    }
+#endif
 }
 
 VOID AppleDisplayLibraryResetDevice(const PVOID Context)

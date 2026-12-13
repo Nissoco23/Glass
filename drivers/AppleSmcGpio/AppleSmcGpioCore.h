@@ -15,10 +15,11 @@
  *    (:92-95) is `base_key | hex_asc_hi(offset) << 8 | hex_asc_lo(offset)`
  *    with lowercase hex digits, and the base key for "apple,smc-gpio"
  *    (:296) is _SMC_KEY("gP\0\0") (:254, :287) -- so pin 25 = "gP19" and
- *    pin 26 = "gP1a". (An "apple,smc-low-gpio" variant with base "gp"
- *    exists at :291/:300; the J414s smc_gpio node is plain apple,smc-gpio,
- *    t602x-die0.dtsi:337-341, so this core implements only the "gP" base
- *    and any other namespace must be refused, not remapped.);
+ *    pin 26 = "gP1a".  The "apple,smc-low-gpio" variant (:291/:300) uses
+ *    base "gp" instead; T603x boards (J514s, J516c) wire their MTP resets
+ *    there.  The base is never guessed: it is the board's own SMCG _DSD
+ *    "ntasp,smc-gpio-key-format" ("gP%02x" or "gp%02x"), "gP" when the
+ *    property is absent, and any other text is refused;
  *  - an output write is smc_write_u32(key, CMD_OUTPUT | value) with
  *    CMD_OUTPUT = 1 << 24 and value 0/1 (macsmc_gpio_set, :187-198;
  *    CMD_OUTPUT, :30).
@@ -88,6 +89,26 @@ int ntasi_smcgpio_key_for_pin(uint32_t pin, uint32_t *key);
  * a pin.
  */
 int ntasi_smcgpio_mtp_reset_mask(uint32_t pin, uint32_t *mask);
+
+/*
+ * The key family of a board's SMC GPIO pins: apple,smc-gpio ("gP%02x", the
+ * default) or apple,smc-low-gpio ("gp%02x").
+ */
+enum ntasi_smcgpio_key_format {
+    NTASI_SMCGPIO_KEY_FORMAT_GPIO = 0,
+    NTASI_SMCGPIO_KEY_FORMAT_LOW_GPIO = 1,
+};
+
+/*
+ * The SMCG _DSD "ntasp,smc-gpio-key-format" text to a key format: exactly
+ * "gP%02x" or "gp%02x".  Anything else is ERR_REFUSED and leaves *format at
+ * the default, so a garbled property never selects the other controller.
+ */
+int ntasi_smcgpio_key_format_parse(const char *text, uint32_t *format);
+
+/* As ntasi_smcgpio_key_for_pin, in the given key format. */
+int ntasi_smcgpio_key_for_pin_format(uint32_t pin, uint32_t format,
+                                     uint32_t *key);
 
 /* CMD_OUTPUT | value (macsmc_gpio_set, gpio-macsmc.c:187-198). */
 uint32_t ntasi_smcgpio_output_command(bool level);

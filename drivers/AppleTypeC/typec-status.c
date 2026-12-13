@@ -81,7 +81,7 @@ static const char *ModeName(uint32_t m)
 
 static const char *PipeName(uint32_t chipId, uint32_t p)
 {
-    int t6031 = (chipId == 0x6031u || chipId == 0x6034u);
+    int t6031 = (chipId == 0x6030u || chipId == 0x6031u || chipId == 0x6034u);
     switch (p) {
     case APPLE_TYPEC_PIPE_DUMMY: return t6031 ? "DUMMY(0x22)" : "DUMMY(0x42)";
     case APPLE_TYPEC_PIPE_USB3:  return t6031 ? "USB3(0x08)"  : "USB3(0x10)";
