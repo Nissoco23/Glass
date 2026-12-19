@@ -51,6 +51,12 @@ const struct ntasi_ans_hw ntasi_ans_hw_secure_bar = {
     .prp_null_check_ctrl_present = false,
     .max_pend_cmds_ctrl_present = false,
     .secure_io_queue_registers = true,
+    .tcb_opcode_zero = true,
+    /* aura/m1n1 and Mu only ever drive this contract one command at a time on
+     * tag 0.  Zeroed files were found on a T8142 running 64 tags; whether the
+     * depth was a cause is not isolated, so stay at one until a deeper queue
+     * is shown to keep data. */
+    .default_queue_depth = 1,
     .split_nvme_bar = true,
 };
 
@@ -70,6 +76,17 @@ const struct ntasi_ans_hw ntasi_ans_hw_t8152 = {
     .queue_reg_shift = NTASI_ANS_REG_SECURE_QREG_SHIFT,
     .linear_sq_ctrl_offset = NTASI_ANS_REG_SECURE_LINEAR_SQ_CTRL,
 };
+
+uint32_t ntasi_ans_queue_depth_limit(const struct ntasi_ans_hw *hw,
+                                     uint32_t requested, uint32_t cap)
+{
+    uint32_t limit = hw->max_queue_depth < cap ? hw->max_queue_depth : cap;
+    uint32_t wanted = requested != 0 ? requested : hw->default_queue_depth;
+
+    if (wanted != 0 && wanted < limit)
+        limit = wanted;
+    return limit == 0 ? 1u : limit;
+}
 
 uint32_t ntasi_ans_pmgr_power_on_value(uint32_t current)
 {

@@ -3388,6 +3388,8 @@ AdoptedLiveSession:
     {
         ULONG asyncSlots = Adapter->Controller.slots < APPLE_NVME_ASYNC_MAX_SLOTS ?
                            Adapter->Controller.slots : APPLE_NVME_ASYNC_MAX_SLOTS;
+        if (Adapter->QueueDepthLimit < asyncSlots)
+            asyncSlots = Adapter->QueueDepthLimit;
         Adapter->AsyncSlotCount = asyncSlots;
         Adapter->AsyncFreeMask = (asyncSlots >= 64u) ?
                                  -1LL : ((1LL << asyncSlots) - 1LL);
@@ -3594,20 +3596,46 @@ DrainAsyncIo(
     _In_ BOOLEAN DisableAfterDrain
     );
 
+static void
+AbortAsyncIoAfterStop(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    );
+
 static BOOLEAN
 StopHardware(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
     )
 {
     BOOLEAN success = TRUE;
+    BOOLEAN drained;
     int status;
 
     if (Adapter->Stopping)
         return TRUE;
     Adapter->Stopping = TRUE;
     Adapter->HardwareReady = FALSE;
-    DrainAsyncIo(Adapter, TRUE);
+    drained = DrainAsyncIo(Adapter, TRUE);
     if (Adapter->Controller.enabled) {
+        /*
+         * Flush before the queues go away.  CC.SHN=normal should imply it,
+         * but an explicit FLUSH reports whether it worked.  Only after a full
+         * drain: otherwise tag 0 may belong to an outstanding command.  Goes
+         * straight to the controller because BlockExecute refuses commands
+         * once Stopping is set.
+         */
+        if (drained && Adapter->Controller.io_queues_created &&
+            !Adapter->ScsiPolicy.read_only && Adapter->BlockDevice.identified) {
+            struct ntasi_ans_sqe flush;
+
+            ntasi_ans_cmd_flush(&flush, Adapter->BlockDevice.media.nsid);
+            status = ntasi_ans_controller_execute(
+                &Adapter->Controller, &Adapter->Controller.io, &flush,
+                NTASI_ANS_DMA_FROM_DEVICE, NULL);
+            if (status != NTASI_ANS_CONTROLLER_OK) {
+                ANS_LOG("stop: FLUSH failed: %d\n", status);
+                success = FALSE;
+            }
+        }
         status = ntasi_ans_controller_stop(&Adapter->Controller);
         if (status != NTASI_ANS_CONTROLLER_OK) {
             StorPortDebugPrint(APPLE_NVME_LOG_ERROR,
@@ -3659,6 +3687,24 @@ StopHardware(
                 "transport unavailable; revoking only this driver's grants\n");
         ntasi_sart_runtime_clear_owned(&Adapter->Sart);
     }
+    /*
+     * SRBs the drain left behind can be failed now, provided the controller
+     * really is out of the picture.  If it is not, completing them would hand
+     * Windows pages that ANS may still read or write.
+     */
+    if (!drained) {
+        if (!Adapter->Controller.enabled ||
+            (Adapter->Asc.ops.cpu_read32 != NULL &&
+             !ntasi_asc_cpu_running(&Adapter->Asc))) {
+            AbortAsyncIoAfterStop(Adapter);
+        } else {
+            ANS_LOG("stop: controller still running; %ld command(s) not "
+                    "completed\n",
+                    InterlockedCompareExchange(&Adapter->AsyncInFlightCount,
+                                               0, 0));
+            success = FALSE;
+        }
+    }
     KeMemoryBarrier();
     return success;
 }
@@ -3668,13 +3714,15 @@ QuiesceForHibernate(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
     )
 {
+    BOOLEAN drained;
     int status;
 
     if (!Adapter->HardwareReady)
         return TRUE;
 
-    DrainAsyncIo(Adapter, TRUE);
-    if (!Adapter->ScsiPolicy.read_only)
+    /* The flush runs on tag 0, which an outstanding command may still own. */
+    drained = DrainAsyncIo(Adapter, TRUE);
+    if (drained && !Adapter->ScsiPolicy.read_only)
         (void)ntasi_ans_block_flush(&Adapter->BlockDevice);
 
     if (Adapter->Controller.enabled) {
@@ -3684,6 +3732,8 @@ QuiesceForHibernate(
             return FALSE;
         }
     }
+    if (!drained)
+        AbortAsyncIoAfterStop(Adapter);
 
     /* Leave RTKit, ASC run bit, and SART grants live so StorPort's HIBER dump
      * copy can warm-adopt the coprocessor and write hiberfil.sys. */
@@ -4662,6 +4712,16 @@ AppleNvmeHwFindAdapter(
         return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
     }
 
+    {
+        ULONG requested = ntasi_apple_nvme_queue_depth_argument(
+            ArgumentString, APPLE_NVME_ASYNC_MAX_SLOTS);
+
+        adapter->QueueDepthLimit = ntasi_ans_queue_depth_limit(
+            adapter->NvmeHw, requested, APPLE_NVME_ASYNC_MAX_SLOTS);
+        ANS_LOG("HwFindAdapter: queue depth %lu (%s)\n",
+                adapter->QueueDepthLimit,
+                requested != 0 ? "qd= in DriverParameter" : "hardware default");
+    }
     ConfigInfo->MaximumTransferLength = APPLE_NVME_MAX_TRANSFER;
     ConfigInfo->NumberOfPhysicalBreaks = APPLE_NVME_MAX_BREAKS;
     ConfigInfo->AlignmentMask = 0;
@@ -4686,8 +4746,7 @@ AppleNvmeHwFindAdapter(
         ConfigInfo->MaxIOsPerLun = 1;
         ConfigInfo->InitialLunQueueDepth = 1;
     } else {
-        ULONG qDepth = adapter->NvmeHw->max_queue_depth < APPLE_NVME_ASYNC_MAX_SLOTS ?
-                       adapter->NvmeHw->max_queue_depth : APPLE_NVME_ASYNC_MAX_SLOTS;
+        ULONG qDepth = adapter->QueueDepthLimit;
         ConfigInfo->MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
         ConfigInfo->MultipleRequestPerLu = TRUE;
         ConfigInfo->SynchronizationModel = StorSynchronizeFullDuplex;
@@ -4965,10 +5024,10 @@ ProcessInquiry(
         response[3] = 2;
         response[4] = 31;
         if (!Adapter->CrashDumpMode) {
-            ULONG qDepth = Adapter->NvmeHw->max_queue_depth < APPLE_NVME_ASYNC_MAX_SLOTS ?
-                           Adapter->NvmeHw->max_queue_depth : APPLE_NVME_ASYNC_MAX_SLOTS;
+            ULONG qDepth = Adapter->QueueDepthLimit;
             /* SPC-4 byte 7 bit 1 (CmdQue=1): advertise tagged command queueing
-             * so Windows disk.sys / storport.sys issues up to QD=64 concurrent IOs. */
+             * so Windows disk.sys / storport.sys issues up to QueueDepthLimit
+             * concurrent IOs. */
             response[7] = 0x02;
             (VOID)StorPortSetDeviceQueueDepth(Adapter, Srb->PathId, Srb->TargetId,
                                               Srb->Lun, qDepth);
@@ -5265,15 +5324,24 @@ DisableAsyncIoSynchronized(
     return TRUE;
 }
 
+/*
+ * Wait until the controller has finished every asynchronous command, then
+ * (DisableAfterDrain) switch the adapter to the synchronous tag-0 path.
+ *
+ * An SRB may only be completed once the controller is done with its command:
+ * completing it earlier lets Windows reuse the data pages and retry the write
+ * while the original command can still DMA from those pages or land after the
+ * retry, and lets the synchronous path reuse tag 0 under a live command.  So a
+ * drain that runs out of time leaves the commands, their SRBs and the async
+ * path as they were and returns FALSE; the caller backs off.
+ */
 static BOOLEAN
 DrainAsyncIo(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
     _In_ BOOLEAN DisableAfterDrain
     )
 {
-    BOOLEAN allDrained = TRUE;
-    ULONG maxAttempts = APPLE_NVME_POLL_LIMIT < 200000u ?
-                        APPLE_NVME_POLL_LIMIT : 200000u;
+    LONG outstanding;
 
     if (Adapter->CrashDumpMode)
         return TRUE;
@@ -5281,36 +5349,53 @@ DrainAsyncIo(
         InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) == 0)
         return TRUE;
 
-    for (ULONG attempt = 0; attempt < maxAttempts; ++attempt) {
+    for (ULONG attempt = 0; attempt < APPLE_NVME_DRAIN_POLLS; ++attempt) {
         (void)StorPortSynchronizeAccess(Adapter, DrainIoCqSynchronized, NULL);
         DrainCompRing(Adapter);
         if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) <= 0)
             break;
-        StorPortStallExecution(1);
+        StorPortStallExecution(APPLE_NVME_DRAIN_POLL_US);
+    }
+    outstanding = InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0);
+    if (outstanding > 0) {
+        ANS_LOG("drain: %ld command(s) still owned by the controller after "
+                "%lu us; leaving them outstanding\n", outstanding,
+                (ULONG)(APPLE_NVME_DRAIN_POLLS * APPLE_NVME_DRAIN_POLL_US));
+        return FALSE;
     }
 
     if (DisableAfterDrain) {
         (void)StorPortSynchronizeAccess(
             Adapter, DisableAsyncIoSynchronized, NULL);
         DrainCompRing(Adapter);
-        if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
-            allDrained = FALSE;
-            for (ULONG tag = 0; tag < Adapter->AsyncSlotCount; ++tag) {
-                PSCSI_REQUEST_BLOCK srb = Adapter->AsyncSlotSrb[tag];
-                if (srb == NULL)
-                    continue;
-                Adapter->AsyncSlotSrb[tag] = NULL;
-                Adapter->AsyncSlotIsFlush[tag] = FALSE;
-                ReleaseAsyncTag(Adapter, tag);
-                InterlockedDecrement(&Adapter->AsyncInFlightCount);
-                srb->SrbStatus = SRB_STATUS_BUS_RESET;
-                StorPortNotification(RequestComplete, Adapter, srb);
-            }
-        }
-    } else if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
-        allDrained = FALSE;
     }
-    return allDrained;
+    return TRUE;
+}
+
+/*
+ * Fail every SRB still recorded against an async tag.  Only legal once the
+ * controller can no longer touch their buffers: it has been disabled, or its
+ * coprocessor has stopped.
+ */
+static void
+AbortAsyncIoAfterStop(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    (void)StorPortSynchronizeAccess(Adapter, DisableAsyncIoSynchronized, NULL);
+    DrainCompRing(Adapter);
+    for (ULONG tag = 0; tag < Adapter->AsyncSlotCount; ++tag) {
+        PSCSI_REQUEST_BLOCK srb = Adapter->AsyncSlotSrb[tag];
+
+        if (srb == NULL)
+            continue;
+        Adapter->AsyncSlotSrb[tag] = NULL;
+        Adapter->AsyncSlotIsFlush[tag] = FALSE;
+        ReleaseAsyncTag(Adapter, tag);
+        InterlockedDecrement(&Adapter->AsyncInFlightCount);
+        srb->SrbStatus = SRB_STATUS_BUS_RESET;
+        StorPortNotification(RequestComplete, Adapter, srb);
+    }
 }
 
 static BOOLEAN
@@ -5402,6 +5487,16 @@ ExecuteOrSubmitIo(
     if (Adapter->CrashDumpMode)
         goto Bounce;
 
+    /*
+     * A FUA write must be on media when it completes.  Whether ANS honours
+     * CDW12.FUA is unproven (the NVMMU TCB carries only the 16-bit NLB), so
+     * take the bounce path, which runs it alone and follows it with FLUSH.
+     * Rare: MODE SENSE reports DPOFUA=0, so write-through normally arrives as
+     * WRITE + SYNCHRONIZE CACHE.
+     */
+    if (asyncMode && Write && Fua)
+        goto Bounce;
+
     sg = StorPortGetScatterGatherList(Adapter, Srb);
     if (sg == NULL || sg->NumberOfElements == 0 ||
         sg->NumberOfElements > APPLE_NVME_MAX_BREAKS)
@@ -5485,8 +5580,12 @@ Bounce:
             SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
             return TRUE;
         }
+        /* The bounce path runs on tag 0: never start it under a live tag. */
         if (asyncMode) {
-            DrainAsyncIo(Adapter, TRUE);
+            if (!DrainAsyncIo(Adapter, TRUE)) {
+                Srb->SrbStatus = SRB_STATUS_BUSY;
+                return TRUE;
+            }
             pausedAsync = TRUE;
         }
         if (Write) {
@@ -5964,13 +6063,15 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     case SRB_FUNCTION_SHUTDOWN:
         if (adapter->ScsiPolicy.read_only) {
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        } else if (!adapter->CrashDumpMode &&
+                   InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0) {
+            /*
+             * A FLUSH covers every write that completed before it, which is
+             * what SHUTDOWN asks for; queue it like SRB_FUNCTION_FLUSH.
+             */
+            if (!SubmitAsyncFlush(adapter, Srb))
+                return TRUE; /* submitted async */
         } else {
-            BOOLEAN pausedAsync = FALSE;
-            if (!adapter->CrashDumpMode &&
-                InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0) {
-                DrainAsyncIo(adapter, TRUE);
-                pausedAsync = TRUE;
-            }
             status = ntasi_ans_block_flush(&adapter->BlockDevice);
             if (adapter->CrashDumpMode &&
                 adapter->DumpMode == NTASI_APPLE_NVME_DUMP_MODE_HIBER &&
@@ -5978,11 +6079,6 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                 /* Commit hiberfil.sys and stop NVMe front-end cleanly before power-off. */
                 (void)ntasi_ans_controller_stop(&adapter->Controller);
                 adapter->HardwareReady = FALSE;
-            }
-            if (pausedAsync && !adapter->Stopping && !adapter->Fatal &&
-                adapter->HardwareReady) {
-                KeMemoryBarrier();
-                InterlockedExchange(&adapter->AsyncIoActive, 1);
             }
             Srb->SrbStatus = status == NTASI_ANS_BLOCK_OK ?
                              SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
@@ -5993,15 +6089,13 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         if (!adapter->CrashDumpMode &&
             (InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0 ||
              InterlockedCompareExchange(&adapter->AsyncInFlightCount, 0, 0) > 0)) {
-            BOOLEAN clean = DrainAsyncIo(adapter, TRUE);
-            if (clean && !adapter->Stopping && !adapter->Fatal &&
-                adapter->HardwareReady) {
-                KeMemoryBarrier();
-                InterlockedExchange(&adapter->AsyncIoActive, 1);
-                Srb->SrbStatus = SRB_STATUS_SUCCESS;
-            } else {
-                Srb->SrbStatus = SRB_STATUS_ERROR;
-            }
+            /*
+             * If the controller does not finish what it owns, fail the reset
+             * and leave those commands to complete normally, or to the adapter
+             * reset StorPort escalates to.
+             */
+            Srb->SrbStatus = DrainAsyncIo(adapter, FALSE) ?
+                             SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
         } else {
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         }
@@ -6030,7 +6124,15 @@ AppleNvmeHwInterrupt(PVOID DeviceExtension)
      */
     if (adapter != NULL && adapter->DumpMode != 0)
         return FALSE;
-    if (adapter != NULL && adapter->HardwareReady) {
+    /*
+     * A StopHardware whose drain timed out leaves async I/O active while it
+     * deletes the queues; keep draining so those commands complete normally
+     * instead of holding the level interrupt.
+     */
+    if (adapter != NULL &&
+        (adapter->HardwareReady ||
+         (adapter->Stopping &&
+          InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0))) {
         if (InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0) {
             ULONG drained = DrainIoCqToRingDirql(adapter);
             bool adminHandled = ntasi_ans_controller_handle_admin_interrupt(
@@ -6123,7 +6225,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.24.0.0\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.27.0.0\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One
