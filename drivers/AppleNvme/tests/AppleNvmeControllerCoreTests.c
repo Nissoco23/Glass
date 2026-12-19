@@ -817,6 +817,7 @@ static void test_clean_stop(void)
 static void test_secure_bar_io_queue_registration(void)
 {
     struct fixture *fixture = &g_fixture;
+    struct ntasi_ans_sqe command;
     int status;
 
     fixture_reset(fixture);
@@ -837,6 +838,26 @@ static void test_secure_bar_io_queue_registration(void)
           "secure IOSQ address is programmed low/high");
     check(fixture->mmio[NTASI_ANS_REG_NVMMU_NUM / 4u] == UINT32_C(0x3f),
           "NVMMU slot count remains in the ANS aperture");
+
+    ntasi_ans_cmd_rw(&command, NTASI_ANS_CMD_WRITE, 1, 9, 0,
+                     UINT64_C(0x200000), 0);
+    fixture->io_tcbs[0].opcode = 0xff;
+    check(ntasi_ans_controller_execute(
+              &fixture->controller, &fixture->controller.io, &command,
+              NTASI_ANS_DMA_TO_DEVICE, NULL) == NTASI_ANS_CONTROLLER_OK &&
+              fixture->io_commands[0].opcode == NTASI_ANS_CMD_WRITE &&
+              fixture->io_tcbs[0].opcode == 0 &&
+              fixture->io_tcbs[0].dma_flags == NTASI_ANS_TCB_DMA_TO_DEVICE,
+          "secure BAR sync write zeroes only the TCB opcode");
+    fixture->complete_commands = false;
+    fixture->io_tcbs[1].opcode = 0xff;
+    check(ntasi_ans_controller_submit_io_async(
+              &fixture->controller, 1, &command, NTASI_ANS_DMA_TO_DEVICE) ==
+                  NTASI_ANS_CONTROLLER_OK &&
+              fixture->io_commands[1].opcode == NTASI_ANS_CMD_WRITE &&
+              fixture->io_tcbs[1].opcode == 0 &&
+              fixture->io_tcbs[1].dma_flags == NTASI_ANS_TCB_DMA_TO_DEVICE,
+          "secure BAR async write zeroes only the TCB opcode");
 
     fixture_reset(fixture);
     check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,

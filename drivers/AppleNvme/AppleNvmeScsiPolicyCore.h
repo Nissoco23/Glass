@@ -39,6 +39,13 @@ int ntasi_apple_nvme_scsi_policy_init(
     const char *arguments,
     bool require_read_only);
 
+/* "qd=N" (1..max_depth) in DriverParameter.  Returns 0 when it is absent,
+ * malformed, out of range or repeated, so that a typo falls back to the
+ * hardware default instead of an unintended depth. */
+uint32_t ntasi_apple_nvme_queue_depth_argument(
+    const char *arguments,
+    uint32_t max_depth);
+
 enum ntasi_apple_nvme_scsi_action ntasi_apple_nvme_scsi_policy_action(
     const struct ntasi_apple_nvme_scsi_policy *policy,
     uint8_t opcode);

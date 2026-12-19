@@ -203,9 +203,31 @@ test_range_fence(void)
           "read-only wins over write ranges, reads stay open");
 }
 
+static void
+test_queue_depth_argument(void)
+{
+    static const char *const ignored[] = {
+        "", "profile=modern;sart=3", "qd=", "qd=0", "qd=65", "qd=-1", "qd=8x",
+        "qd= 8", "QD=8", "xqd=8", "qd=4294967297", "qd=8;qd=4", "qd=8;qd=",
+    };
+
+    check(ntasi_apple_nvme_queue_depth_argument(NULL, 64) == 0,
+          "no arguments requests no depth");
+    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); ++i)
+        check(ntasi_apple_nvme_queue_depth_argument(ignored[i], 64) == 0,
+              ignored[i]);
+    check(ntasi_apple_nvme_queue_depth_argument("qd=1", 64) == 1 &&
+              ntasi_apple_nvme_queue_depth_argument(
+                  "profile=modern;sart=3;qd=64", 64) == 64 &&
+              ntasi_apple_nvme_queue_depth_argument(
+                  "qd=8;write_ranges=1-2;hiber=1", 64) == 8,
+          "qd= is read in any position next to the other tokens");
+}
+
 int
 main(void)
 {
+    test_queue_depth_argument();
     test_parse();
     test_actions();
     test_range_parse();

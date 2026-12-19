@@ -134,6 +134,31 @@ ntasi_apple_nvme_scsi_policy_init(
     return NTASI_APPLE_NVME_POLICY_OK;
 }
 
+uint32_t
+ntasi_apple_nvme_queue_depth_argument(
+    const char *arguments,
+    uint32_t max_depth)
+{
+    const char *cursor = arguments;
+    uint32_t depth = 0;
+
+    while (cursor != NULL && *cursor != '\0') {
+        const char *end = strchr(cursor, ';');
+        size_t length = end == NULL ? strlen(cursor) : (size_t)(end - cursor);
+
+        if (token_starts_with(cursor, length, "qd=")) {
+            uint64_t value = 0;
+
+            if (depth != 0 || !parse_u64_dec(cursor + 3, length - 3, &value) ||
+                value == 0 || value > max_depth)
+                return 0;
+            depth = (uint32_t)value;
+        }
+        cursor = end == NULL ? NULL : end + 1;
+    }
+    return depth;
+}
+
 bool
 ntasi_apple_nvme_scsi_policy_io_allowed(
     const struct ntasi_apple_nvme_scsi_policy *policy,

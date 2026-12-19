@@ -471,6 +471,13 @@ struct ntasi_ans_hw {
     /* Newer ASC wrapper v6/v8 parts admit I/O queues through secure queue
      * registers rather than the legacy ANS2 controls. */
     bool secure_io_queue_registers;
+    /* Leave the NVMMU TCB opcode byte zero, as macOS and aura/m1n1 do.  Linux
+     * copies the SQE opcode; that is only known good on the single-BAR
+     * generations. */
+    bool tcb_opcode_zero;
+    /* Commands to keep outstanding unless the caller asks for another depth;
+     * 0 means every slot the hardware has. */
+    uint32_t default_queue_depth;
     /* Split NVMe controller BAR (reg[9], M4/M5) vs single reg[3] window. */
     bool split_nvme_bar;
     /* T8152 `nvme-secure-reg-layout`: AQA/ASQ/ACQ and secure I/O queue regs
@@ -478,6 +485,11 @@ struct ntasi_ans_hw {
     uint32_t queue_reg_shift;
     uint32_t linear_sq_ctrl_offset;
 };
+
+/* How many I/O commands may be outstanding: `requested` (0 = no request) or
+ * the contract's default, never above `cap` or max_queue_depth, at least 1. */
+uint32_t ntasi_ans_queue_depth_limit(const struct ntasi_ans_hw *hw,
+                                     uint32_t requested, uint32_t cap);
 
 /* Secure I/O queue registration window.  IOQA deliberately reuses the
  * legacy MAX_PEND_CMDS offset, but the two contracts are mutually exclusive. */

@@ -364,6 +364,8 @@ int ntasi_ans_controller_submit_io_async(
     if (controller->hw->submission_mode ==
         NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
         ntasi_ans_tcb_fill(&queue->memory.tcbs[tag], slot, direction);
+        if (controller->hw->tcb_opcode_zero)
+            queue->memory.tcbs[tag].opcode = 0;
     }
     dma_write_barrier(controller);
     /*
@@ -482,6 +484,8 @@ int ntasi_ans_controller_execute(
     if (controller->hw->submission_mode ==
         NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
         ntasi_ans_tcb_fill(&queue->memory.tcbs[tag], slot, direction);
+        if (controller->hw->tcb_opcode_zero)
+            queue->memory.tcbs[tag].opcode = 0;
         controller->last_tcb = queue->memory.tcbs[tag];
     } else {
         memset(&controller->last_tcb, 0, sizeof(controller->last_tcb));

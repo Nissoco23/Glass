@@ -74,6 +74,13 @@
 #define APPLE_NVME_ASYNC_COMP_MASK      (APPLE_NVME_ASYNC_COMP_RING - 1u)
 #define APPLE_NVME_POLL_LIMIT           2000000u
 #define APPLE_NVME_DUMP_POLL_LIMIT      1000000u
+/*
+ * How long a drain waits for the controller to finish the commands it owns:
+ * 1,000,000 x 10 us = 10 s, the flush bound aura uses on T8142 (a write can
+ * sit behind the drive's cache and background work for seconds).
+ */
+#define APPLE_NVME_DRAIN_POLLS          1000000u
+#define APPLE_NVME_DRAIN_POLL_US        10u
 #define APPLE_NVME_ASC_STOP_SETTLE_POLLS 1000u
 #define APPLE_NVME_NAMESPACE_ID         1u
 
@@ -469,6 +476,11 @@ typedef struct _APPLE_NVME_ADAPTER {
      * CrashDumpMode stays on the synchronous tag-0 path inside DumpRegion).
      */
     volatile LONG AsyncIoActive;
+    /*
+     * Commands this adapter may have outstanding: "qd=N" in DriverParameter,
+     * else the hardware contract's default (ntasi_ans_queue_depth_limit).
+     */
+    ULONG QueueDepthLimit;
     ULONG AsyncSlotCount;
     volatile LONG64 AsyncFreeMask;
     volatile LONG AsyncInFlightCount;
